@@ -155,18 +155,24 @@ jobs:
                       continue
                   val_start = m.end()
                   comp = find_enclosing_call(src, start_kw)
+                  print(f"Found containerColor inside: '{comp}'")
                   if comp.endswith('Colors') or comp in KEEP_DIRECT:
                       continue
                   out.append(src[last:start_kw])
                   if comp == 'Surface':
                       out.append('color = ')
                       last = val_start
-                  else:
+                  elif comp in COLORS_WRAPPER:
                       val_end = extract_arg_end(src, val_start)
                       expr = src[val_start:val_end].strip()
-                      wrapper = COLORS_WRAPPER.get(comp, 'CardDefaults.cardColors')
-                      replacement = 'colors = ' + wrapper + '(containerColor = ' + expr + ')'
-                      out.append(replacement)
+                      wrapper = COLORS_WRAPPER[comp]
+                      out.append('colors = ' + wrapper + '(containerColor = ' + expr + ')')
+                      last = val_end
+                  else:
+                      # Unknown composable without containerColor/colors parameter: remove invalid argument cleanly
+                      val_end = extract_arg_end(src, val_start)
+                      if val_end < len(src) and src[val_end] == ',':
+                          val_end += 1
                       last = val_end
               out.append(src[last:])
               return ''.join(out)
