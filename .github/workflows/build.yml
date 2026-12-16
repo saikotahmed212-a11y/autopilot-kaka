@@ -13,12 +13,38 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Auto-Unzip
+      - name: Auto-Unzip & Targeted Fix
         run: |
           ZIP_FILE=$(ls *.zip 2>/dev/null | head -n 1)
           if [ -n "$ZIP_FILE" ]; then
             echo "Unzipping $ZIP_FILE..."
             unzip -o "$ZIP_FILE"
+            python3 - << 'EOF'
+          import pathlib, re
+
+          # 1. Fix AutomationsScreen.kt: CircleShape import & containerColor -> color/colors
+          for kt in pathlib.Path('.').rglob('AutomationsScreen.kt'):
+              text = kt.read_text(encoding='utf-8', errors='replace')
+              new_text = text
+              if 'CircleShape' in new_text and 'import androidx.compose.foundation.shape.CircleShape' not in new_text:
+                  new_text = re.sub(r'(^package\s+[^\n]+\n)', r'\1import androidx.compose.foundation.shape.CircleShape\n', new_text, count=1)
+              new_text = re.sub(r'\bcontainerColor\s*=', 'color =', new_text)
+              if new_text != text:
+                  print(f"Fixed AutomationsScreen.kt: {kt}")
+                  kt.write_text(new_text, encoding='utf-8')
+
+          # 2. Print exact broken lines from AppRepository.kt & CommonComponents.kt for verification
+          def check_lines(filename, line_nums):
+              for kt in pathlib.Path('.').rglob(filename):
+                  lines = kt.read_text(encoding='utf-8', errors='replace').splitlines(keepends=True)
+                  print(f"--- {kt} ---")
+                  for ln in line_nums:
+                      if 1 <= ln <= len(lines):
+                          print(f"{ln}: {lines[ln-1]}", end='')
+
+          check_lines('AppRepository.kt', [246, 247, 248, 249, 250])
+          check_lines('CommonComponents.kt', [774, 775, 776, 795, 796, 797])
+          EOF
           else
             echo "Error: কোনো .zip ফাইল পাওয়া যায়নি!"
             exit 1
