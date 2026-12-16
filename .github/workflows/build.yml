@@ -71,7 +71,8 @@ jobs:
                   return line
               return ''.join('\\"' if i in escape_indices else ch for i, ch in enumerate(line))
 
-          for kt in pathlib.Path('.').rglob('AppleDeviceCatalog.kt'):
+          # Fix broken quotes across ALL Kotlin files (including AppleDeviceCatalog.kt, AppRepository.kt, CommonComponents.kt)
+          for kt in pathlib.Path('.').rglob('*.kt'):
               text = kt.read_text(encoding='utf-8', errors='replace')
               new_text = ''.join(fix_line(l) for l in text.splitlines(keepends=True))
               if new_text != text:
@@ -169,7 +170,6 @@ jobs:
                       out.append('colors = ' + wrapper + '(containerColor = ' + expr + ')')
                       last = val_end
                   else:
-                      # Unknown composable without containerColor/colors parameter: remove invalid argument cleanly
                       val_end = extract_arg_end(src, val_start)
                       if val_end < len(src) and src[val_end] == ',':
                           val_end += 1
