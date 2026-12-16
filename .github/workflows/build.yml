@@ -20,6 +20,7 @@ jobs:
             echo "Unzipping $ZIP_FILE..."
             unzip -o "$ZIP_FILE"
             find . -name "MainActivity.kt" -exec sed -i '/import androidx\.compose\.material3\.MenuAnchorType/d; s/\.menuAnchor([^)]*)/.menuAnchor()/g' {} +
+            find . -name "AppleDeviceCatalog.kt" -exec python3 -c 'import re, sys; [open(p, "w").write(re.sub(r"(\d)\"(?=\s*[^,\)\]\}\s])", r"\1-inch", open(p).read())) for p in sys.argv[1:]]' {} +
           else
             echo "Error: কোনো .zip ফাইল পাওয়া যায়নি!"
             exit 1
