@@ -77,6 +77,111 @@ jobs:
               if new_text != text:
                   print(f"Fixed broken quotes in {kt}")
                   kt.write_text(new_text, encoding='utf-8')
+
+          KEEP_DIRECT = {'Badge', 'NavigationBar', 'ModalBottomSheet', 'BottomSheetScaffold', 'AlertDialog'}
+
+          COLORS_WRAPPER = {
+              'Card': 'CardDefaults.cardColors',
+              'OutlinedCard': 'CardDefaults.outlinedCardColors',
+              'ElevatedCard': 'CardDefaults.elevatedCardColors',
+              'Button': 'ButtonDefaults.buttonColors',
+              'FilledTonalButton': 'ButtonDefaults.filledTonalButtonColors',
+              'OutlinedButton': 'ButtonDefaults.outlinedButtonColors',
+              'TextButton': 'ButtonDefaults.textButtonColors',
+              'FilledIconButton': 'IconButtonDefaults.filledIconButtonColors',
+              'FilledTonalIconButton': 'IconButtonDefaults.filledTonalIconButtonColors',
+              'OutlinedIconButton': 'IconButtonDefaults.outlinedIconButtonColors',
+              'IconButton': 'IconButtonDefaults.iconButtonColors',
+              'FilterChip': 'FilterChipDefaults.filterChipColors',
+              'AssistChip': 'AssistChipDefaults.assistChipColors',
+              'SuggestionChip': 'SuggestionChipDefaults.suggestionChipColors',
+              'InputChip': 'InputChipDefaults.inputChipColors',
+              'TopAppBar': 'TopAppBarDefaults.topAppBarColors',
+              'CenterAlignedTopAppBar': 'TopAppBarDefaults.centerAlignedTopAppBarColors',
+          }
+
+          def find_enclosing_call(src, pos):
+              depth = 0
+              i = pos - 1
+              while i >= 0:
+                  ch = src[i]
+                  if ch == ')':
+                      depth += 1
+                  elif ch == '(':
+                      if depth == 0:
+                          m = re.search(r'([A-Za-z_][A-Za-z0-9_]*)\s*$', src[:i])
+                          return m.group(1) if m else ''
+                      depth -= 1
+                  i -= 1
+              return ''
+
+          def extract_arg_end(src, start):
+              depth = 0
+              in_str = False
+              i = start
+              n = len(src)
+              while i < n:
+                  ch = src[i]
+                  if in_str:
+                      if ch == '\\':
+                          i += 2
+                          continue
+                      if ch == '"':
+                          in_str = False
+                  else:
+                      if ch == '"':
+                          in_str = True
+                      elif ch in '([{':
+                          depth += 1
+                      elif ch in ')]}':
+                          if depth == 0:
+                              return i
+                          depth -= 1
+                      elif ch == ',' and depth == 0:
+                          return i
+                      elif ch == '\n' and depth == 0:
+                          prev_part = src[start:i].rstrip()
+                          if prev_part and prev_part[-1] not in '.(+-*/=?:|&':
+                              return i
+                  i += 1
+              return n
+
+          def fix_container_color(src):
+              out = []
+              last = 0
+              for m in re.finditer(r'\bcontainerColor\s*=\s*', src):
+                  start_kw = m.start()
+                  if start_kw < last:
+                      continue
+                  val_start = m.end()
+                  comp = find_enclosing_call(src, start_kw)
+                  if comp.endswith('Colors') or comp in KEEP_DIRECT:
+                      continue
+                  out.append(src[last:start_kw])
+                  if comp == 'Surface':
+                      out.append('color = ')
+                      last = val_start
+                  else:
+                      val_end = extract_arg_end(src, val_start)
+                      expr = src[val_start:val_end].strip()
+                      wrapper = COLORS_WRAPPER.get(comp, 'CardDefaults.cardColors')
+                      replacement = 'colors = ' + wrapper + '(containerColor = ' + expr + ')'
+                      out.append(replacement)
+                      last = val_end
+              out.append(src[last:])
+              return ''.join(out)
+
+          for kt in pathlib.Path('.').rglob('AutomationsScreen.kt'):
+              text = kt.read_text(encoding='utf-8', errors='replace')
+              new_text = fix_container_color(text)
+              if 'CircleShape' in new_text and 'import androidx.compose.foundation.shape.CircleShape' not in new_text:
+                  new_text = re.sub(r'(^package\s+[^\n]+\n)', r'\1import androidx.compose.foundation.shape.CircleShape\n', new_text, count=1)
+              for helper in ('CardDefaults', 'ButtonDefaults', 'IconButtonDefaults', 'FilterChipDefaults', 'AssistChipDefaults', 'SuggestionChipDefaults', 'InputChipDefaults', 'TopAppBarDefaults'):
+                  if helper in new_text and f'import androidx.compose.material3.{helper}' not in new_text and 'import androidx.compose.material3.*' not in new_text:
+                      new_text = re.sub(r'(^package\s+[^\n]+\n)', rf'\1import androidx.compose.material3.{helper}\n', new_text, count=1)
+              if new_text != text:
+                  print(f"Fixed CircleShape / containerColor in {kt}")
+                  kt.write_text(new_text, encoding='utf-8')
           EOF
           else
             echo "Error: কোনো .zip ফাইল পাওয়া যায়নি!"
