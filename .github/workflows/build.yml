@@ -20,7 +20,64 @@ jobs:
             echo "Unzipping $ZIP_FILE..."
             unzip -o "$ZIP_FILE"
             find . -name "MainActivity.kt" -exec sed -i '/import androidx\.compose\.material3\.MenuAnchorType/d; s/\.menuAnchor([^)]*)/.menuAnchor()/g' {} +
-            find . -name "AppleDeviceCatalog.kt" -exec python3 -c 'import re, sys, pathlib; [pathlib.Path(p).write_text(re.sub(r"(\d)\"(?=\s*[^,\)\]\}\s])", r"\1-inch", pathlib.Path(p).read_text())) for p in sys.argv[1:]]' {} +
+            python3 - << 'EOF'
+          import pathlib, re
+
+          CLOSE_AFTER = re.compile(r'^\s*($|,|\)|\]|\}|;|:|\+|\.|==|!=|=|\?|//|\b(?:to|in|is|as|and|or|else)\b)')
+          OPEN_BEFORE = re.compile(r'(?:^|[\(\[\{,=+:?]|->|\b(?:return|to|in|is|as|else)\b)\s*$')
+
+          def fix_line(line):
+              if '"""' in line:
+                  return line
+              stripped = line.lstrip()
+              if stripped.startswith('//') or stripped.startswith('/*') or stripped.startswith('*'):
+                  return line
+              qs = [i for i, ch in enumerate(line) if ch == '"' and (i == 0 or line[i - 1] != '\\')]
+              if len(qs) < 2:
+                  return line
+              escape_indices = set()
+              idx = 0
+              n = len(qs)
+              while idx < n:
+                  if idx == n - 1:
+                      break
+                  found_close = -1
+                  for cand in range(idx + 1, n):
+                      c_pos = qs[cand]
+                      after = line[c_pos + 1:]
+                      if not CLOSE_AFTER.match(after):
+                          continue
+                      if after.lstrip().startswith('//'):
+                          found_close = cand
+                          break
+                      if cand + 1 < n:
+                          next_open = qs[cand + 1]
+                          between = line[c_pos + 1:next_open]
+                          if not OPEN_BEFORE.search(between):
+                              continue
+                      found_close = cand
+                      break
+                  if found_close == -1:
+                      for inner in range(idx + 1, n - 1):
+                          escape_indices.add(qs[inner])
+                      break
+                  else:
+                      for inner in range(idx + 1, found_close):
+                          escape_indices.add(qs[inner])
+                      if line[qs[found_close] + 1:].lstrip().startswith('//'):
+                          break
+                      idx = found_close + 1
+              if not escape_indices:
+                  return line
+              return ''.join('\\"' if i in escape_indices else ch for i, ch in enumerate(line))
+
+          for kt in pathlib.Path('.').rglob('AppleDeviceCatalog.kt'):
+              text = kt.read_text(encoding='utf-8', errors='replace')
+              new_text = ''.join(fix_line(l) for l in text.splitlines(keepends=True))
+              if new_text != text:
+                  print(f"Fixed broken quotes in {kt}")
+                  kt.write_text(new_text, encoding='utf-8')
+          EOF
           else
             echo "Error: কোনো .zip ফাইল পাওয়া যায়নি!"
             exit 1
