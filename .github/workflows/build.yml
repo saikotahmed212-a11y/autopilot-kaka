@@ -39,8 +39,21 @@ jobs:
             chmod +x gradlew
             ./gradlew assembleDebug
           else
-            echo "Error: gradlew পাওয়া যায়নি।"
-            exit 1
+            SETTINGS_FILE=$(find . -maxdepth 5 \( -name "settings.gradle" -o -name "settings.gradle.kts" \) | head -n 1)
+            if [ -n "$SETTINGS_FILE" ]; then
+              PROJECT_DIR=$(dirname "$SETTINGS_FILE")
+            else
+              BUILD_FILE=$(find . -maxdepth 4 \( -name "build.gradle" -o -name "build.gradle.kts" \) | awk '{ print length, $0 }' | sort -n | cut -d" " -f2- | head -n 1)
+              PROJECT_DIR=$(dirname "$BUILD_FILE")
+            fi
+
+            if [ -n "$PROJECT_DIR" ] && [ "$PROJECT_DIR" != "." ] || [ -f "build.gradle" ] || [ -f "build.gradle.kts" ]; then
+              cd "$PROJECT_DIR"
+              gradle assembleDebug
+            else
+              echo "Error: এটি Android Gradle প্রোজেক্ট নয়।"
+              exit 1
+            fi
           fi
 
       - name: Upload APK for Direct Download
