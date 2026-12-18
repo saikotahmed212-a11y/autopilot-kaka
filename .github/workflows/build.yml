@@ -124,6 +124,7 @@ jobs:
           if [[ ! -f gradlew || ! -f gradle/wrapper/gradle-wrapper.jar ]]; then
             echo "Wrapper missing. Generating in an empty temp dir (avoids loading project plugins)..."
             WDIR="$(mktemp -d)"
+            touch "${WDIR}/settings.gradle"
             (cd "${WDIR}" && gradle wrapper --gradle-version 8.10.2 --no-daemon)
             cp "${WDIR}/gradlew" "${WDIR}/gradlew.bat" ./
             mkdir -p gradle/wrapper
