@@ -14,7 +14,7 @@ jobs:
   build:
     name: Compile & Verify AutoPilot APK
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -30,16 +30,15 @@ jobs:
             exit 0
           fi
 
-          ZIP_FILE="$(find . -maxdepth 2 -type f -name '*.zip' ! -path './.git/*' ! -path './github/*' | head -n 1 || true)"
+          ZIP_FILE="$(find . -maxdepth 2 -type f -name '*.zip' ! -path './.git/*' ! -path './.github/*' | head -n 1 || true)"
           if [[ -z "${ZIP_FILE}" ]]; then
-            echo "ERROR: Neither settings.gradle.kts/app/build.gradle.kts nor any .zip archive found!"
+            echo "ERROR: No Android project and no .zip archive found!"
             ls -la
             exit 1
           fi
 
           echo "Found archive: ${ZIP_FILE}"
           TMP_DIR="$(mktemp -d)"
-          trap 'rm -rf "${TMP_DIR}"' EXIT
           unzip -q -o "${ZIP_FILE}" -d "${TMP_DIR}"
 
           SRC_ROOT=""
@@ -56,37 +55,26 @@ jobs:
           fi
 
           if [[ -z "${SRC_ROOT}" ]]; then
-            echo "ERROR: Archive did not contain a valid Android project (missing settings.gradle.kts / app/build.gradle.kts)"
+            echo "ERROR: Archive has no valid Android project (settings.gradle.kts / app/build.gradle.kts missing)"
             exit 1
           fi
 
-          echo "Extracting project files from ${SRC_ROOT} into repository root (preserving .git and .github)..."
-          if command -v rsync >/dev/null 2>&1; then
-            rsync -a --exclude='.git' --exclude='.github' "${SRC_ROOT}/" "./"
-          else
-            rm -rf "${SRC_ROOT}/.git" "${SRC_ROOT}/.github"
-            cp -a "${SRC_ROOT}/." "./"
-          fi
-
-      - name: Integrity & Legacy Name Check
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "Project files check passed."
+          rm -rf "${SRC_ROOT}/.git" "${SRC_ROOT}/.github"
+          cp -a "${SRC_ROOT}/." "./"
+          rm -rf "${TMP_DIR}"
+          echo "Project extracted."
           ls -la
-          test -f settings.gradle.kts || test -f settings.gradle
 
       - name: Setup JDK 17 (Temurin)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '17'
-          cache: 'gradle'
 
       - name: Setup Android SDK & Install API 35
         uses: android-actions/setup-android@v3
         with:
-          packages: 'platforms;android-35'
+          packages: 'platforms;android-35 build-tools;35.0.0'
           accept-android-sdk-licenses: true
 
       - name: Setup Gradle
@@ -94,36 +82,56 @@ jobs:
         with:
           gradle-version: '8.10.2'
 
+      - name: Fix KSP plugin version (2.0.21-1.0.27 does not exist)
+        shell: bash
+        run: |
+          set -euo pipefail
+          FILES="$(find . -maxdepth 3 \( -name '*.gradle.kts' -o -name '*.gradle' -o -name 'libs.versions.toml' \) ! -path './.git/*')"
+          for f in $FILES; do
+            # Non-existent KSP release -> real release
+            sed -i 's/2\.0\.21-1\.0\.27/2.0.21-1.0.28/g' "$f"
+          done
+
+          # If Kotlin is 2.0.21, force KSP to match
+          if [[ -f gradle/libs.versions.toml ]]; then
+            KOTLIN_V="$(grep -E '^kotlin *= *"' gradle/libs.versions.toml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/' || true)"
+            echo "Detected Kotlin version: ${KOTLIN_V:-unknown}"
+            if [[ "${KOTLIN_V:-}" == "2.0.21" ]]; then
+              sed -i -E 's/^ksp *= *"[^"]*"/ksp = "2.0.21-1.0.28"/' gradle/libs.versions.toml
+            fi
+          fi
+          echo "--- KSP references ---"
+          grep -rn "ksp" gradle/ build.gradle.kts app/build.gradle.kts 2>/dev/null || true
+
+      - name: Fix OkHttp version (pin to 4.12.0)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f "gradle/libs.versions.toml" ]]; then
+            sed -i -E 's/^okhttp *= *"[^"]*"/okhttp = "4.12.0"/' gradle/libs.versions.toml || true
+          fi
+          for f in build.gradle.kts build.gradle app/build.gradle.kts app/build.gradle; do
+            if [[ -f "$f" ]]; then
+              sed -i -E 's#com\.squareup\.okhttp3:okhttp:[0-9][^"'"'"']*#com.squareup.okhttp3:okhttp:4.12.0#g' "$f" || true
+            fi
+          done
+          grep -rn "okhttp" gradle/ app/build.gradle* 2>/dev/null || true
+
       - name: Ensure Gradle Wrapper exists
         shell: bash
         run: |
           set -euo pipefail
-          if [[ ! -f "./gradlew" ]]; then
-            echo "gradlew not found in repository. Generating Gradle Wrapper..."
-            gradle wrapper
-          else
-            echo "gradlew already exists."
+          if [[ ! -f gradlew || ! -f gradle/wrapper/gradle-wrapper.jar ]]; then
+            echo "Wrapper missing. Generating in an empty temp dir (avoids loading project plugins)..."
+            WDIR="$(mktemp -d)"
+            (cd "${WDIR}" && gradle wrapper --gradle-version 8.10.2 --no-daemon)
+            cp "${WDIR}/gradlew" "${WDIR}/gradlew.bat" ./
+            mkdir -p gradle/wrapper
+            cp "${WDIR}/gradle/wrapper/"* gradle/wrapper/
+            rm -rf "${WDIR}"
           fi
-          chmod +x ./gradlew
-
-      - name: Fix Kotlin / OkHttp compilation error
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "Applying OkHttp compatibility fix (downgrading to 4.12.0)..."
-          if [[ -f "gradle/libs.versions.toml" ]]; then
-            sed -i 's/okhttp = "5\.[^"]*"/okhttp = "4.12.0"/g' gradle/libs.versions.toml || true
-            sed -i 's/okhttp = "4\.[^"]*"/okhttp = "4.12.0"/g' gradle/libs.versions.toml || true
-          fi
-          for f in build.gradle.kts build.gradle app/build.gradle.kts app/build.gradle; do
-            if [[ -f "$f" ]]; then
-              sed -i 's/com\.squareup\.okhttp3:okhttp:[0-9][^"'\'']*/com.squareup.okhttp3:okhttp:4.12.0/g' "$f" || true
-            fi
-          done
-          echo "Fix applied. Verifying..."
-          grep -r "okhttp" gradle/ app/ 2>/dev/null || true
-          echo "---"
-          echo "Note: If the error persists, consider upgrading Kotlin to 2.2.0+ and OkHttp to 5.1.0+ in libs.versions.toml."
+          chmod +x gradlew
+          ./gradlew --version
 
       - name: Build Debug APK
         shell: bash
@@ -135,13 +143,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          APK=$(find app/build/outputs/apk -name "*.apk" | head -n 1)
-          if [[ -z "$APK" ]]; then
+          APK="$(find app/build/outputs/apk -name '*.apk' | head -n 1 || true)"
+          if [[ -z "${APK}" ]]; then
             echo "ERROR: No APK found!"
             exit 1
           fi
-          echo "APK found: $APK"
-          ls -la "$APK"
+          echo "APK found: ${APK}"
+          ls -la "${APK}"
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4
