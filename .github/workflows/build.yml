@@ -7,6 +7,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     name: Compile & Verify AutoPilot APK
@@ -21,38 +24,48 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
           if [[ -f "settings.gradle.kts" && -f "app/build.gradle.kts" ]]; then
             echo "Direct Android project detected in repository root. Skipping unzip."
+            exit 0
+          fi
+
+          ZIP_FILE="$(find . -maxdepth 2 -type f -name '*.zip' ! -path './.git/*' ! -path './.github/*' | head -n 1 || true)"
+          if [[ -z "${ZIP_FILE}" ]]; then
+            echo "ERROR: Neither settings.gradle.kts/app/build.gradle.kts nor any .zip archive found!"
+            ls -la
+            exit 1
+          fi
+
+          echo "Found archive: ${ZIP_FILE}"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "${TMP_DIR}"' EXIT
+          unzip -q -o "${ZIP_FILE}" -d "${TMP_DIR}"
+
+          SRC_ROOT=""
+          if [[ -f "${TMP_DIR}/settings.gradle.kts" && -f "${TMP_DIR}/app/build.gradle.kts" ]]; then
+            SRC_ROOT="${TMP_DIR}"
           else
-            ZIP_FILE="$(find . -maxdepth 2 -type f -name '*.zip' ! -path './.git/*' ! -path './.github/*' | head -n 1 || true)"
-            if [[ -z "${ZIP_FILE}" ]]; then
-              echo "ERROR: Neither settings.gradle.kts/app/build.gradle.kts nor any .zip archive found!"
-              ls -la
-              exit 1
-            fi
-            echo "Found archive: ${ZIP_FILE}"
-            TMP_DIR="$(mktemp -d)"
-            unzip -q -o "${ZIP_FILE}" -d "${TMP_DIR}"
-            SRC_ROOT=""
-            if [[ -f "${TMP_DIR}/settings.gradle.kts" && -f "${TMP_DIR}/app/build.gradle.kts" ]]; then
-              SRC_ROOT="${TMP_DIR}"
-            else
-              FOUND_SETTINGS="$(find "${TMP_DIR}" -maxdepth 3 -type f -name 'settings.gradle.kts' | head -n 1 || true)"
-              if [[ -n "${FOUND_SETTINGS}" ]]; then
-                CANDIDATE="$(dirname "${FOUND_SETTINGS}")"
-                if [[ -f "${CANDIDATE}/app/build.gradle.kts" ]]; then
-                  SRC_ROOT="${CANDIDATE}"
-                fi
+            FOUND_SETTINGS="$(find "${TMP_DIR}" -maxdepth 3 -type f -name 'settings.gradle.kts' | head -n 1 || true)"
+            if [[ -n "${FOUND_SETTINGS}" ]]; then
+              CANDIDATE="$(dirname "${FOUND_SETTINGS}")"
+              if [[ -f "${CANDIDATE}/app/build.gradle.kts" ]]; then
+                SRC_ROOT="${CANDIDATE}"
               fi
             fi
-            if [[ -z "${SRC_ROOT}" ]]; then
-              echo "ERROR: Archive did not contain a valid Android project (missing settings.gradle.kts / app/build.gradle.kts)."
-              rm -rf "${TMP_DIR}"
-              exit 1
-            fi
-            echo "Extracting project files from ${SRC_ROOT} into repository root (preserving .git and .github)..."
+          fi
+
+          if [[ -z "${SRC_ROOT}" ]]; then
+            echo "ERROR: Archive did not contain a valid Android project (missing settings.gradle.kts / app/build.gradle.kts)."
+            exit 1
+          fi
+
+          echo "Extracting project files from ${SRC_ROOT} into repository root (preserving .git and .github)..."
+          if command -v rsync >/dev/null 2>&1; then
             rsync -a --exclude='.git' --exclude='.github' "${SRC_ROOT}/" "./"
-            rm -rf "${TMP_DIR}"
+          else
+            rm -rf "${SRC_ROOT}/.git" "${SRC_ROOT}/.github"
+            cp -a "${SRC_ROOT}/." "./"
           fi
 
       - name: Integrity & Legacy Name Check
@@ -62,10 +75,12 @@ jobs:
           test -f "settings.gradle.kts" || { echo "MISSING settings.gradle.kts"; exit 1; }
           test -f "app/build.gradle.kts" || { echo "MISSING app/build.gradle.kts"; exit 1; }
           test -f "app/src/main/AndroidManifest.xml" || { echo "MISSING app/src/main/AndroidManifest.xml"; exit 1; }
-          if grep -Rni "rufus" app/src/main/; then
+
+          if grep -RniI "rufus" app/src/main/; then
             echo "ERROR: Forbidden legacy name detected in app/src/main/!"
             exit 1
           fi
+
           echo "Integrity check passed."
 
       - name: Setup JDK 17 (Temurin)
@@ -78,11 +93,20 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          if [[ ! -d "${SDK_ROOT}" ]]; then
-            echo "ERROR: Android SDK directory not found at ${SDK_ROOT}"
+
+          SDK_ROOT=""
+          for CANDIDATE in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "/usr/local/lib/android/sdk"; do
+            if [[ -n "${CANDIDATE}" && -d "${CANDIDATE}" ]]; then
+              SDK_ROOT="${CANDIDATE}"
+              break
+            fi
+          done
+
+          if [[ -z "${SDK_ROOT}" ]]; then
+            echo "ERROR: Android SDK directory not found (checked ANDROID_HOME, ANDROID_SDK_ROOT, /usr/local/lib/android/sdk)."
             exit 1
           fi
+
           echo "Using preinstalled Android SDK at: ${SDK_ROOT}"
 
           SDKMANAGER=""
@@ -94,9 +118,11 @@ jobs:
               SDKMANAGER="${FOUND_SM}"
             fi
           fi
+
           if [[ -z "${SDKMANAGER}" ]] && command -v sdkmanager >/dev/null 2>&1; then
             SDKMANAGER="$(command -v sdkmanager)"
           fi
+
           if [[ -z "${SDKMANAGER}" || ! -x "${SDKMANAGER}" ]]; then
             echo "ERROR: sdkmanager not found under ${SDK_ROOT}"
             ls -la "${SDK_ROOT}" || true
@@ -115,7 +141,7 @@ jobs:
 
           (
             set +o pipefail
-            yes | "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" --licenses >/dev/null 2>&1 || true
+            yes | "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" --licenses >/dev/null || true
           )
 
           NEEDED=()
@@ -140,13 +166,15 @@ jobs:
       - name: Setup Gradle 8.10.2
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: 8.10.2
+          gradle-version: '8.10.2'
 
       - name: Build Debug APK
         shell: bash
         run: |
           set -euo pipefail
-          if [[ -f "./gradlew" && -f "./gradle/wrapper/gradle-wrapper.jar" ]]; then
+
+          if [[ -f "./gradlew" && -f "./gradle/wrapper/gradle-wrapper.jar" && -f "./gradle/wrapper/gradle-wrapper.properties" ]]; then
+            sed -i 's/\r$//' ./gradlew
             chmod +x ./gradlew
             echo "Building with project Gradle wrapper..."
             ./gradlew clean assembleDebug --stacktrace --no-daemon
