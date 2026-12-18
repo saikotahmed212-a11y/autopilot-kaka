@@ -74,7 +74,6 @@ jobs:
           set -euo pipefail
           echo "Project files check passed."
           ls -la
-          echo "Checking gradle files..."
           test -f settings.gradle.kts || test -f settings.gradle
 
       - name: Setup JDK 17 (Temurin)
@@ -95,17 +94,27 @@ jobs:
         with:
           gradle-version: '8.10.2'
 
+      - name: Ensure Gradle Wrapper exists
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -f "./gradlew" ]]; then
+            echo "gradlew not found in repository. Generating Gradle Wrapper..."
+            gradle wrapper
+          else
+            echo "gradlew already exists."
+          fi
+          chmod +x ./gradlew
+
       - name: Fix Kotlin / OkHttp compilation error
         shell: bash
         run: |
           set -euo pipefail
           echo "Applying OkHttp compatibility fix (downgrading to 4.12.0)..."
-          # 1. Handle libs.versions.toml
           if [[ -f "gradle/libs.versions.toml" ]]; then
             sed -i 's/okhttp = "5\.[^"]*"/okhttp = "4.12.0"/g' gradle/libs.versions.toml || true
             sed -i 's/okhttp = "4\.[^"]*"/okhttp = "4.12.0"/g' gradle/libs.versions.toml || true
           fi
-          # 2. Handle build.gradle.kts / build.gradle
           for f in build.gradle.kts build.gradle app/build.gradle.kts app/build.gradle; do
             if [[ -f "$f" ]]; then
               sed -i 's/com\.squareup\.okhttp3:okhttp:[0-9][^"'\'']*/com.squareup.okhttp3:okhttp:4.12.0/g' "$f" || true
@@ -120,7 +129,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          chmod +x ./gradlew 2>/dev/null || true
           ./gradlew :app:assembleDebug --stacktrace --no-daemon
 
       - name: Verify APK exists
