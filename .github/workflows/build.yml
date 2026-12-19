@@ -2,374 +2,596 @@ name: Build AutoPilot Debug APK
 
 on:
   push:
-    branches: [ main, master ]
-  pull_request:
-    branches: [ main, master ]
+    branches:
+      - main
+      - master
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
-    name: Compile & Verify AutoPilot APK
+    name: Build Debug APK
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      - name: Auto-detect project layout or safely extract the NEWEST ZIP
+      - name: Auto-detect Gradle project or extract newest ZIP
         shell: bash
         run: |
           set -euo pipefail
 
-          # Pick the zip that was committed most recently (ties: the later file name wins).
-          ZIP_FILE=""; BEST=-1
-          while IFS= read -r -d '' z; do
-            ts="$(git log -1 --format=%ct -- "$z" 2>/dev/null || true)"; ts="${ts:-0}"
-            echo "zip candidate: $z (last commit time: $ts)"
-            if (( ts > BEST )) || { (( ts == BEST )) && [[ "$z" > "$ZIP_FILE" ]]; }; then
-              BEST="$ts"; ZIP_FILE="$z"
+          ROOT_FOUND=0
+          ROOT_TS=0
+          if [ -f "settings.gradle.kts" ] || [ -f "settings.gradle" ]; then
+            if [ -d "app" ]; then
+              ROOT_FOUND=1
+              ROOT_TS=$(git log -1 --format=%ct -- settings.gradle.kts settings.gradle app 2>/dev/null || echo 0)
             fi
-          done < <(find . -maxdepth 2 -type f -iname '*.zip' ! -path './.git/*' ! -path './.github/*' -print0)
-
-          if [[ -f "settings.gradle.kts" && -f "app/build.gradle.kts" ]]; then
-            ROOT_TS="$(git log -1 --format=%ct -- settings.gradle.kts 2>/dev/null || true)"; ROOT_TS="${ROOT_TS:-0}"
-            if [[ -z "${ZIP_FILE}" || "${ROOT_TS}" -ge "${BEST}" ]]; then
-              echo "Using the Android project that is already in the repository root."
-              exit 0
-            fi
-            echo "A zip is newer than the project in the repository root -> using the zip."
           fi
 
-          if [[ -z "${ZIP_FILE}" ]]; then
-            echo "ERROR: No Android project and no .zip archive found!"
-            ls -la
-            exit 1
+          NEWEST_ZIP=""
+          NEWEST_ZIP_TS=-1
+          while IFS= read -r z; do
+            [ -n "$z" ] || continue
+            ts=$(git log -1 --format=%ct -- "$z" 2>/dev/null || echo 0)
+            if [ "$ts" -gt "$NEWEST_ZIP_TS" ]; then
+              NEWEST_ZIP_TS="$ts"
+              NEWEST_ZIP="$z"
+            fi
+          done < <(find . -maxdepth 2 -type f -iname "*.zip" ! -path "./.git/*" ! -path "./.github/*" | sort)
+
+          echo "Root project found: ${ROOT_FOUND} (ts=${ROOT_TS})"
+          echo "Newest ZIP: ${NEWEST_ZIP:-none} (ts=${NEWEST_ZIP_TS})"
+
+          USE_ZIP=0
+          if [ "$ROOT_FOUND" -eq 0 ]; then
+            if [ -n "$NEWEST_ZIP" ]; then
+              USE_ZIP=1
+            else
+              echo "::error::No Gradle project (settings.gradle[.kts] + app/) and no .zip file found."
+              ls -la
+              exit 1
+            fi
+          elif [ -n "$NEWEST_ZIP" ] && [ "$NEWEST_ZIP_TS" -gt "$ROOT_TS" ]; then
+            USE_ZIP=1
           fi
 
-          echo "==> Using archive: ${ZIP_FILE}"
-          TMP_DIR="$(mktemp -d)"
-          unzip -q -o "${ZIP_FILE}" -d "${TMP_DIR}"
+          if [ "$USE_ZIP" -eq 1 ]; then
+            echo "Extracting ${NEWEST_ZIP} (preserving .git and .github)..."
+            TMP_DIR="$(mktemp -d)"
+            unzip -q -o "$NEWEST_ZIP" -d "$TMP_DIR"
 
-          SRC_ROOT=""
-          if [[ -f "${TMP_DIR}/settings.gradle.kts" && -f "${TMP_DIR}/app/build.gradle.kts" ]]; then
-            SRC_ROOT="${TMP_DIR}"
-          else
-            while IFS= read -r -d '' FOUND_SETTINGS; do
-              CANDIDATE="$(dirname "${FOUND_SETTINGS}")"
-              if [[ -f "${CANDIDATE}/app/build.gradle.kts" ]]; then
-                SRC_ROOT="${CANDIDATE}"
-                break
+            SRC_ROOT=""
+            if [ -f "${TMP_DIR}/settings.gradle.kts" ] || [ -f "${TMP_DIR}/settings.gradle" ]; then
+              SRC_ROOT="$TMP_DIR"
+            else
+              FIRST_SETTINGS="$(find "$TMP_DIR" -maxdepth 4 \( -name "settings.gradle.kts" -o -name "settings.gradle" \) | head -n 1 || true)"
+              if [ -n "$FIRST_SETTINGS" ]; then
+                SRC_ROOT="$(dirname "$FIRST_SETTINGS")"
               fi
-            done < <(find "${TMP_DIR}" -maxdepth 3 -type f -name 'settings.gradle.kts' -print0)
+            fi
+
+            if [ -z "$SRC_ROOT" ]; then
+              echo "::error::No settings.gradle[.kts] found inside ${NEWEST_ZIP}."
+              find "$TMP_DIR" -maxdepth 4
+              rm -rf "$TMP_DIR"
+              exit 1
+            fi
+
+            echo "Project root inside ZIP: ${SRC_ROOT}"
+            rm -rf "${SRC_ROOT}/.git" "${SRC_ROOT}/.github"
+            cp -a "${SRC_ROOT}/." "./"
+            rm -rf "$TMP_DIR"
+          else
+            echo "Using Gradle project directly from repository root."
           fi
 
-          if [[ -z "${SRC_ROOT}" ]]; then
-            echo "ERROR: Archive has no valid Android project (settings.gradle.kts / app/build.gradle.kts missing)"
-            exit 1
-          fi
-
-          rm -rf "${SRC_ROOT}/.git" "${SRC_ROOT}/.github"
-          cp -a "${SRC_ROOT}/." "./"
-          rm -rf "${TMP_DIR}"
-          echo "Project extracted."
           ls -la
+          ls -la app/
 
       - name: Setup JDK 17 (Temurin)
         uses: actions/setup-java@v5
         with:
-          distribution: 'temurin'
+          distribution: temurin
           java-version: '17'
 
-      - name: Setup Android SDK & Install API 35
+      - name: Setup Android SDK
         uses: android-actions/setup-android@v3
-        with:
-          packages: 'platforms;android-35 build-tools;35.0.0'
-          accept-android-sdk-licenses: true
+
+      - name: Install Android SDK 35 components
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.10.2'
+          gradle-version: 8.10.2
+          cache-read-only: false
 
-      - name: Fix KSP plugin version (2.0.21-1.0.27 does not exist)
+      - name: Create local.properties
         shell: bash
         run: |
           set -euo pipefail
-          FILES="$(find . -maxdepth 3 \( -name '*.gradle.kts' -o -name '*.gradle' -o -name 'libs.versions.toml' \) ! -path './.git/*')"
-          for f in $FILES; do
-            sed -i 's/2\.0\.21-1\.0\.27/2.0.21-1.0.28/g' "$f"
-          done
-          if [[ -f gradle/libs.versions.toml ]]; then
-            KOTLIN_V="$(grep -E '^kotlin *= *"' gradle/libs.versions.toml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/' || true)"
-            echo "Detected Kotlin version: ${KOTLIN_V:-unknown}"
-            if [[ "${KOTLIN_V:-}" == "2.0.21" ]]; then
-              sed -i -E 's/^ksp *= *"[^"]*"/ksp = "2.0.21-1.0.28"/' gradle/libs.versions.toml
-            fi
-          fi
-          grep -rn "ksp" gradle/ build.gradle.kts app/build.gradle.kts 2>/dev/null || true
+          echo "sdk.dir=${ANDROID_SDK_ROOT}" > local.properties
 
-      - name: Strategy A - pin OkHttp to 4.12.0 (originals backed up for fallback)
+      - name: Sanitize Kotlin/Java sources (BOM, NBSP, zero-width, CRLF)
         shell: bash
         run: |
           set -euo pipefail
-          BAK="${RUNNER_TEMP}/ci-bak"
-          mkdir -p "${BAK}"
-          for f in gradle/libs.versions.toml build.gradle.kts build.gradle app/build.gradle.kts app/build.gradle; do
-            [[ -f "$f" ]] && cp --parents "$f" "${BAK}/"
-          done
-          if [[ -f "gradle/libs.versions.toml" ]]; then
-            sed -i -E 's/^okhttp *= *"[^"]*"/okhttp = "4.12.0"/' gradle/libs.versions.toml || true
-          fi
-          for f in build.gradle.kts build.gradle app/build.gradle.kts app/build.gradle; do
-            if [[ -f "$f" ]]; then
-              sed -i -E 's#com\.squareup\.okhttp3:okhttp:[0-9][^"'"'"']*#com.squareup.okhttp3:okhttp:4.12.0#g' "$f" || true
-            fi
-          done
-          grep -rn "okhttp" gradle/ app/build.gradle* 2>/dev/null || true
+          [ -d app/src ] || exit 0
+          find app/src -type f \( -name '*.kt' -o -name '*.kts' -o -name '*.java' -o -name '*.xml' \) -print0 | \
+            xargs -0 -r perl -CSD -pi -e '
+              s/^\x{FEFF}// if $. == 1;
+              s/\r\n/\n/g;
+              s/\x{00A0}/ /g;
+              s/[\x{200B}-\x{200D}\x{2060}\x{FEFF}]//g;
+            '
 
-      - name: Strategy A - add OkHttp 4 compatibility shims (dns lambda)
+      - name: Auto-fix unescaped quote literals in Kotlin
         shell: bash
         run: |
           set -euo pipefail
-          # OkHttp 5 accepts `.dns { host -> ... }` and `Dns { ... }`; OkHttp 4.12 does not.
-          # Extension/top-level functions in the same package make that code compile on 4.12.
-          mapfile -t FILES < <(grep -rnP '\.dns\s*\{|(?<![\w.])Dns\s*\{' app/src --include=*.kt | grep -vP ':\s*Dns\s*\{' | cut -d: -f1 | sort -u || true)
-          if [[ ${#FILES[@]} -eq 0 ]]; then
-            echo "No lambda-style dns usage found. No shim needed."
-            exit 0
-          fi
-          declare -A DONE
-          for f in "${FILES[@]}"; do
-            PKG="$(grep -m1 -E '^package ' "$f" | sed -E 's/^package +//; s/[; ]+$//' || true)"
-            KEY="${PKG:-default}"
-            if [[ -n "${DONE[$KEY]:-}" ]]; then continue; fi
-            DONE[$KEY]=1
-            DIR="$(dirname "$f")"
-            echo "Writing shim for package '${PKG}' in ${DIR}"
-            {
-              if [[ -n "$PKG" ]]; then echo "package ${PKG}"; echo; fi
-              echo "import java.net.InetAddress"
-              echo
-              echo "// Auto-generated by CI: lets OkHttp 5 style lambdas compile against OkHttp 4.12."
-              echo "fun okhttp3.OkHttpClient.Builder.dns(block: (String) -> List<InetAddress>): okhttp3.OkHttpClient.Builder ="
-              echo "    this.dns(object : okhttp3.Dns {"
-              echo "        override fun lookup(hostname: String): List<InetAddress> = block(hostname)"
-              echo "    })"
-              echo
-              echo "@Suppress(\"FunctionName\")"
-              echo "fun Dns(block: (String) -> List<InetAddress>): okhttp3.Dns ="
-              echo "    object : okhttp3.Dns {"
-              echo "        override fun lookup(hostname: String): List<InetAddress> = block(hostname)"
-              echo "    }"
-            } > "${DIR}/CiOkHttpShims.kt"
-            cat "${DIR}/CiOkHttpShims.kt"
-          done
-
-      - name: Auto-fix unescaped quote literals in Kotlin (e.g. ""Windows"" -> "\"Windows\"")
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Client-hint values such as ""Windows"" or ""Google Chrome";v="130"" were written without
-          # backslash escapes. Kotlin reads them as broken strings (Unexpected tokens, Expecting ',' ...).
-          # This rewrites them to valid escaped strings. It is idempotent: fixed code is left alone.
           python3 - <<'PY'
-          import re, pathlib
+          import pathlib, re
 
-          BAD = re.compile(r'""(?=[A-Za-z$])(.*?)""(?=,|$|\s+else\b)')
+          def split_code_and_comment(line: str):
+              in_str = False
+              esc = False
+              i = 0
+              n = len(line)
+              while i < n:
+                  ch = line[i]
+                  if in_str:
+                      if esc:
+                          esc = False
+                      elif ch == '\\':
+                          esc = True
+                      elif ch == '"':
+                          in_str = False
+                  else:
+                      if ch == '/' and i + 1 < n and line[i + 1] == '/':
+                          return line[:i], line[i:]
+                      elif ch == '"':
+                          in_str = True
+                  i += 1
+              return line, ''
 
-          def fix_line(line):
-              line = line.replace('""""', '"\\"\\""')
-              def repl(m):
-                  inner = m.group(1).replace('\\"', '"').replace('"', '\\"')
-                  return '"\\"' + inner + '\\""'
-              return BAD.sub(repl, line)
+          def has_unclosed_block_comment(code: str) -> bool:
+              in_str = False
+              esc = False
+              in_bc = False
+              i = 0
+              n = len(code)
+              while i < n:
+                  ch = code[i]
+                  nxt = code[i + 1] if i + 1 < n else ''
+                  if in_bc:
+                      if ch == '*' and nxt == '/':
+                          in_bc = False
+                          i += 2
+                          continue
+                  elif in_str:
+                      if esc:
+                          esc = False
+                      elif ch == '\\':
+                          esc = True
+                      elif ch == '"':
+                          in_str = False
+                  else:
+                      if ch == '/' and nxt == '/':
+                          break
+                      elif ch == '/' and nxt == '*':
+                          in_bc = True
+                          i += 2
+                          continue
+                      elif ch == '"':
+                          in_str = True
+                  i += 1
+              return in_bc
 
-          total = 0
-          for p in pathlib.Path("app/src").rglob("*.kt"):
-              src = p.read_text(encoding="utf-8")
-              lines = src.split("\n")
-              new = [fix_line(l) for l in lines]
-              changed = sum(1 for a, b in zip(lines, new) if a != b)
-              if changed:
-                  p.write_text("\n".join(new), encoding="utf-8")
-                  print(f"fixed {changed} line(s) in {p}")
-                  total += changed
-          print("Total lines fixed:", total)
+          EMPTY_QUAD = re.compile(
+              r'(?:(?<=^)|(?<=[\s=(,\[{:?>]))(?<!")""""(?!")(?=\s*(?:[,)\]};?:+]|\belse\b|$))'
+          )
+          QUAD_WRAPPED = re.compile(
+              r'(?:(?<=^)|(?<=[\s=(,\[{:?>]))(?<!")""""(?=[A-Za-z0-9?$_\-\.])(.*?)""""(?!")(?=\s*(?:[,)\]};?:+]|\belse\b|$))'
+          )
+          DOUBLE_WRAPPED = re.compile(
+              r'(?:(?<=^)|(?<=[\s=(,\[{:?>]))(?<!")""(?=[A-Za-z0-9?$_\-\.])(.*?)""(?!")(?=\s*(?:[,)\]};?:+]|\belse\b|$))'
+          )
+          CH_ASSIGN = re.compile(
+              r'^(\s*(?:(?:val|var)\s+\w+(?:\s*:\s*[\w<>?., ]+)?\s*=|"[^"]+"\s*to|\w[\w.\[\]]*\s*(?:=|to|->|:)|return)\s*)("(?:[^"]|"[^"]*)+")(\s*[,)\]};]?\s*)$'
+          )
+
+          def escape_inner(inner: str) -> str:
+              inner = inner.replace('\\"', '"').replace('"', '\\"')
+              return '"\\"' + inner + '\\""'
+
+          def safe_fix_wrapped(m):
+              inner = m.group(1)
+              if '""' in inner:
+                  return m.group(0)
+              if re.search(r'"\s*(?:to|as|is|in|else)\s*"', inner):
+                  return m.group(0)
+              if re.search(r'"\s*,\s*[A-Za-z_][A-Za-z0-9_]*\s*=', inner):
+                  return m.group(0)
+              return escape_inner(inner)
+
+          def fix_ch_line(code: str) -> str:
+              if ';v="' not in code:
+                  return code
+              m = CH_ASSIGN.match(code)
+              if not m:
+                  return code
+              prefix, val, suffix = m.group(1), m.group(2), m.group(3)
+              if ';v=\\"' in val or '""' in val:
+                  return code
+              if re.search(r'"\s+to\s+"', val) or re.search(r'"\s*,\s*[A-Za-z_]\w*\s*=', val):
+                  return code
+              return prefix + escape_inner(val[1:-1]) + suffix
+
+          def apply_inline_fixes(code: str) -> str:
+              code = EMPTY_QUAD.sub('"\\"\\""', code)
+              for _ in range(5):
+                  nc = QUAD_WRAPPED.sub(safe_fix_wrapped, code)
+                  if nc == code:
+                      break
+                  code = nc
+              for _ in range(5):
+                  nc = DOUBLE_WRAPPED.sub(safe_fix_wrapped, code)
+                  if nc == code:
+                      break
+                  code = nc
+              code = fix_ch_line(code)
+              return code
+
+          def fix_line_stateful(line: str, in_raw: bool, in_bc: bool):
+              if in_bc:
+                  idx = line.find('*/')
+                  if idx == -1:
+                      return line, False, True
+                  return line, False, has_unclosed_block_comment(line[idx + 2:])
+
+              if in_raw:
+                  if '"""' in line:
+                      return line, (line.count('"""') % 2 == 0), False
+                  return line, True, False
+
+              if '"""' in line:
+                  t = EMPTY_QUAD.sub('"\\"\\""', line)
+                  for _ in range(5):
+                      nt = QUAD_WRAPPED.sub(safe_fix_wrapped, t)
+                      if nt == t:
+                          break
+                      t = nt
+                  if '"""' in t:
+                      return line, (line.count('"""') % 2 == 1), False
+                  code, comment = split_code_and_comment(t)
+                  return apply_inline_fixes(code) + comment, False, False
+
+              code, comment = split_code_and_comment(line)
+              if has_unclosed_block_comment(code):
+                  return line, False, True
+              return apply_inline_fixes(code) + comment, False, False
+
+          root = pathlib.Path("app/src")
+          changed = 0
+          if root.exists():
+              for p in sorted(root.rglob("*.kt")):
+                  orig = p.read_text(encoding="utf-8", errors="replace")
+                  in_raw = False
+                  in_bc = False
+                  out_lines = []
+                  file_changed = 0
+                  for lineno, line in enumerate(orig.splitlines(keepends=True), 1):
+                      nl = '\n' if line.endswith('\n') else ''
+                      body = line[:-1] if nl else line
+                      fixed, in_raw, in_bc = fix_line_stateful(body, in_raw, in_bc)
+                      if fixed != body:
+                          print(f"Fixed {p}:{lineno}")
+                          print(f"  - {body}")
+                          print(f"  + {fixed}")
+                          file_changed += 1
+                          changed += 1
+                      out_lines.append(fixed + nl)
+                  if file_changed:
+                      p.write_text("".join(out_lines), encoding="utf-8")
+          print(f"Total Kotlin lines fixed: {changed}")
           PY
 
-      - name: Sanitize Kotlin/Java sources (invisible characters, BOM, CRLF)
+      - name: Fix KSP plugin version for Kotlin 2.0.21
         shell: bash
         run: |
           set -euo pipefail
-          # Copy-pasted code often carries non-breaking spaces, zero-width chars, a BOM or CRLF
-          # line endings, which the Kotlin parser reports as "Unexpected tokens".
-          find app/src -type f \( -name '*.kt' -o -name '*.java' \) -print0 \
-            | xargs -0 -r perl -CSD -pi -e 's/\x{FEFF}//g; s/[\x{200B}\x{200C}\x{200D}\x{2060}]//g; s/\x{00A0}/ /g; s/\r$//;'
-          echo "Source sanitize done."
+          while IFS= read -r -d '' f; do
+            if grep -q '2\.0\.21-1\.0\.27' "$f"; then
+              echo "Updating KSP in $f -> 2.0.21-1.0.28"
+              sed -i 's/2\.0\.21-1\.0\.27/2.0.21-1.0.28/g' "$f"
+            fi
+          done < <(find . -maxdepth 4 \( -name '*.gradle' -o -name '*.gradle.kts' -o -name '*.toml' \) ! -path './.git/*' ! -path './.gradle/*' ! -path './build/*' -print0)
 
       - name: Ensure Gradle Wrapper exists
         shell: bash
         run: |
           set -euo pipefail
-          if [[ ! -f gradlew || ! -f gradle/wrapper/gradle-wrapper.jar ]]; then
-            echo "Wrapper missing. Generating in an empty temp dir..."
-            WDIR="$(mktemp -d)"
-            touch "${WDIR}/settings.gradle"
-            (cd "${WDIR}" && gradle wrapper --gradle-version 8.10.2 --no-daemon)
-            cp "${WDIR}/gradlew" "${WDIR}/gradlew.bat" ./
+          if [ ! -f "gradlew" ] || [ ! -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+            echo "Generating Gradle 8.10.2 wrapper..."
+            TMP_W="$(mktemp -d)"
+            printf 'rootProject.name = "tmp"\n' > "${TMP_W}/settings.gradle.kts"
+            gradle -p "${TMP_W}" wrapper --gradle-version 8.10.2 --no-daemon
             mkdir -p gradle/wrapper
-            cp "${WDIR}/gradle/wrapper/"* gradle/wrapper/
-            rm -rf "${WDIR}"
+            cp "${TMP_W}/gradlew" ./gradlew
+            cp "${TMP_W}/gradlew.bat" ./gradlew.bat
+            cp "${TMP_W}/gradle/wrapper/gradle-wrapper.jar" gradle/wrapper/gradle-wrapper.jar
+            cp "${TMP_W}/gradle/wrapper/gradle-wrapper.properties" gradle/wrapper/gradle-wrapper.properties
+            rm -rf "${TMP_W}"
           fi
           chmod +x gradlew
-          ./gradlew --version
 
       - name: Build Debug APK (with automatic fallback strategy)
         shell: bash
+        env:
+          GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8"
         run: |
-          set -uo pipefail
-          LOGDIR="${RUNNER_TEMP}/logs"
-          mkdir -p "${LOGDIR}"
+          set -euo pipefail
+          mkdir -p ci-logs
 
-          run_build() {
-            local name="$1"; shift
-            ./gradlew :app:assembleDebug --no-daemon --console=plain "$@" 2>&1 | tee "${LOGDIR}/${name}.log"
-            return "${PIPESTATUS[0]}"
-          }
           is_syntax_error() {
             grep -qE 'Unexpected tokens|Expecting|Name expected|Illegal character|Unclosed' "$1"
           }
 
-          echo "=============== Attempt 1: OkHttp 4.12.0 + shims ==============="
-          if run_build attempt1; then
-            echo "Attempt 1 succeeded."
+          BAK="$(mktemp -d)"
+          while IFS= read -r -d '' f; do
+            cp --parents "$f" "${BAK}/"
+          done < <(find . -maxdepth 4 \( -name '*.gradle' -o -name '*.gradle.kts' -o -name '*.toml' \) ! -path './.git/*' ! -path './.gradle/*' ! -path './build/*' -print0)
+
+          echo "=== Strategy A: Checking OkHttp versions in Gradle files ==="
+          while IFS= read -r -d '' f; do
+            if grep -qE 'com\.squareup\.okhttp3:(okhttp|okhttp-dnsoverhttps|logging-interceptor|okhttp-bom):' "$f"; then
+              echo "Pinning OkHttp artifacts in $f -> 4.12.0"
+              sed -i -E 's#(com\.squareup\.okhttp3:(okhttp|okhttp-dnsoverhttps|logging-interceptor|okhttp-bom):)[0-9][^"'"'"']*#\14.12.0#g' "$f"
+            fi
+            if [[ "$f" == *.toml ]] && grep -qE '^\s*okhttp\s*=\s*"5\.' "$f"; then
+              echo "Pinning okhttp version catalog entry in $f -> 4.12.0"
+              sed -i -E 's#^(\s*okhttp\s*=\s*)"5\.[^"]*"#\1"4.12.0"#g' "$f"
+            fi
+          done < <(find . -maxdepth 4 \( -name '*.gradle' -o -name '*.gradle.kts' -o -name '*.toml' \) ! -path './.git/*' ! -path './.gradle/*' ! -path './build/*' -print0)
+
+          if [ -d app/src ]; then
+            HAS_EXISTING_SHIM=0
+            if grep -rqE 'fun\s+(okhttp3\.)?OkHttpClient\.Builder\.dns\s*\(|fun\s+Dns\s*\(' app/src --include='*.kt' 2>/dev/null; then
+              HAS_EXISTING_SHIM=1
+              echo "Existing DNS shim detected — skipping auto-generated shim."
+            fi
+
+            if [ "$HAS_EXISTING_SHIM" -eq 0 ]; then
+              MATCHES="$(grep -rlP '\.dns\s*\{|(?<![\w.])Dns\s*\{' app/src --include='*.kt' 2>/dev/null || true)"
+              if [ -n "$MATCHES" ]; then
+                echo "=== Adding OkHttp 4 DNS compatibility shims ==="
+                while IFS= read -r f; do
+                  [ -n "$f" ] || continue
+                  PKG="$(grep -m1 -E '^package ' "$f" | sed -E 's/^package[[:space:]]+([^[:space:];]+).*/\1/' || true)"
+                  [ -n "$PKG" ] || continue
+                  SHIM="$(dirname "$f")/CiOkHttpShims.kt"
+                  if [ ! -f "$SHIM" ]; then
+                    {
+                      printf 'package %s\n\n' "$PKG"
+                      printf 'import java.net.InetAddress\n'
+                      printf 'import okhttp3.Dns\n'
+                      printf 'import okhttp3.OkHttpClient\n\n'
+                      printf 'internal fun OkHttpClient.Builder.dns(block: (String) -> List<InetAddress>): OkHttpClient.Builder =\n'
+                      printf '    dns(object : Dns { override fun lookup(hostname: String): List<InetAddress> = block(hostname) })\n\n'
+                      printf 'internal fun Dns(block: (String) -> List<InetAddress>): Dns =\n'
+                      printf '    object : Dns { override fun lookup(hostname: String): List<InetAddress> = block(hostname) }\n'
+                    } > "$SHIM"
+                    echo "Created shim: $SHIM"
+                  fi
+                done <<< "$MATCHES"
+              fi
+            fi
+          fi
+
+          echo "=== Attempt 1: Building with OkHttp 4.12.0 ==="
+          set +e
+          ./gradlew :app:assembleDebug --no-daemon --stacktrace -x lintDebug -x testDebugUnitTest 2>&1 | tee ci-logs/attempt1.log
+          RC=${PIPESTATUS[0]}
+          set -e
+
+          if [ "$RC" -ne 0 ] && is_syntax_error ci-logs/attempt1.log; then
+            echo "=== Attempt 1b: Normalizing curly quotes in failing Kotlin files ==="
+            FAIL_FILES="$(grep -oE 'file:///[^:]+\.kt' ci-logs/attempt1.log | sed -E "s|^file://${GITHUB_WORKSPACE}/||; s|^file:///||" | sort -u || true)"
+            if [ -n "$FAIL_FILES" ]; then
+              while IFS= read -r ff; do
+                if [ -f "$ff" ]; then
+                  echo "Checking curly quotes in $ff"
+                  perl -CSD -pi -e 's/[\x{2018}\x{2019}]/\x27/g; s/[\x{201C}\x{201D}]/"/g;' "$ff"
+                fi
+              done <<< "$FAIL_FILES"
+              set +e
+              ./gradlew :app:assembleDebug --no-daemon --stacktrace -x lintDebug -x testDebugUnitTest 2>&1 | tee ci-logs/attempt1b.log
+              RC=${PIPESTATUS[0]}
+              set -e
+              if [ "$RC" -ne 0 ] && is_syntax_error ci-logs/attempt1b.log; then
+                cp ci-logs/attempt1b.log ci-logs/final.log
+                echo "::error::Kotlin syntax errors remain in source code (see Summary & failing-sources artifact)."
+                rm -rf "${BAK}"
+                exit "$RC"
+              fi
+            else
+              cp ci-logs/attempt1.log ci-logs/final.log
+              echo "::error::Kotlin syntax errors detected; could not isolate failing files."
+              rm -rf "${BAK}"
+              exit "$RC"
+            fi
+          fi
+
+          if [ "$RC" -eq 0 ]; then
+            echo "SUCCESS with Attempt 1 / 1b"
+            cp ci-logs/attempt1.log ci-logs/final.log 2>/dev/null || true
+            rm -rf "${BAK}"
             exit 0
           fi
 
-          if is_syntax_error "${LOGDIR}/attempt1.log"; then
-            echo
-            echo "=============== Kotlin SYNTAX errors detected in source files ==============="
-            echo "Trying extended cleanup (curly quotes -> straight quotes), then one rebuild."
-            find app/src -type f -name '*.kt' -print0 \
-              | xargs -0 -r perl -CSD -pi -e 's/[\x{2018}\x{2019}]/\x27/g; s/[\x{201C}\x{201D}]/"/g;'
-            if run_build attempt1b; then
-              echo "Attempt 1b succeeded."
-              exit 0
-            fi
-            if is_syntax_error "${LOGDIR}/attempt1b.log"; then
-              echo
-              echo "The source code itself has syntax errors. Changing OkHttp/Kotlin settings cannot fix that."
-              echo "See the 'Show offending source lines' step for the exact lines."
-              exit 1
-            fi
-          fi
-
-          echo
-          echo "=============== Attempt 2: original OkHttp + skip Kotlin metadata check ==============="
-          BAK="${RUNNER_TEMP}/ci-bak"
-          if [[ -d "${BAK}" ]]; then
-            cp -a "${BAK}/." ./
-          fi
+          echo "=== Strategy B: Restoring original Gradle files & retrying ==="
+          cp -a "${BAK}/." "./"
+          rm -rf "${BAK}"
           find app/src -name 'CiOkHttpShims.kt' -delete 2>/dev/null || true
 
-          INIT="${RUNNER_TEMP}/skip-metadata.init.gradle"
-          cat > "${INIT}" <<'GRADLE'
-          allprojects {
-              tasks.configureEach { t ->
-                  if (t.class.name.startsWith('org.jetbrains.kotlin.gradle.tasks.KotlinCompile')) {
-                      try {
-                          t.compilerOptions.freeCompilerArgs.add('-Xskip-metadata-version-check')
-                      } catch (Throwable ignored) { }
-                  }
-              }
-          }
-          GRADLE
-
-          if run_build attempt2 -I "${INIT}"; then
-            echo "Attempt 2 succeeded."
-            exit 0
+          if [ -f "gradle.properties" ]; then
+            grep -q 'skip-metadata-version-check' gradle.properties || \
+              printf '\nkotlin.freeCompilerArgs=-Xskip-metadata-version-check\n' >> gradle.properties
           fi
 
-          echo "All attempts failed. See the summary steps."
-          exit 1
+          set +e
+          ./gradlew :app:assembleDebug --no-daemon --stacktrace -x lintDebug -x testDebugUnitTest \
+            -Pkotlin.compiler.execution.strategy=in-process 2>&1 | tee ci-logs/attempt2.log
+          RC=${PIPESTATUS[0]}
+          set -e
+          cp ci-logs/attempt2.log ci-logs/final.log
+          exit "$RC"
 
-      - name: Show compile errors (summary)
+      - name: Show offending source lines (on failure)
         if: failure()
-        shell: bash
-        run: |
-          for f in "${RUNNER_TEMP}"/logs/*.log; do
-            [[ -f "$f" ]] || continue
-            echo "################ $(basename "$f") ################"
-            grep -nE '^e: |What went wrong|Execution failed|Could not (resolve|find)|Unresolved reference|error:' -A2 "$f" \
-              | sed -E 's#file:///home/runner/work/[^/]+/[^/]+/##' | head -n 60
-          done
-
-      - name: Show offending source lines
-        if: failure()
-        shell: bash
-        run: |
-          LOGS=("${RUNNER_TEMP}"/logs/*.log)
-          OUT="${RUNNER_TEMP}/failing-src"
-          mkdir -p "${OUT}"
-          ERRS="${RUNNER_TEMP}/errs.txt"
-          grep -hoE 'e: file:///[^ ]+\.kt:[0-9]+:[0-9]+' "${LOGS[@]}" 2>/dev/null \
-            | sed -E 's#^e: file://##' | sort -u > "${ERRS}" || true
-          if [[ ! -s "${ERRS}" ]]; then
-            echo "No file-level Kotlin errors found."
-            exit 0
-          fi
-          cut -d: -f1 "${ERRS}" | sort -u | while IFS= read -r FILE; do
-            [[ -f "$FILE" ]] || continue
-            cp "$FILE" "${OUT}/" 2>/dev/null || true
-            echo
-            echo "################ ${FILE#*/autopilot-kaka/} ################"
-            echo "--- non-ASCII characters in this file (first 15 lines) ---"
-            grep -nP '[^\x00-\x7F]' "$FILE" | head -n 15 | cat -A | cut -c1-160 || true
-            echo "--- lines with errors (cat -A shows hidden characters: ^I tab, M-BM- = non-breaking space) ---"
-            grep -F "${FILE}:" "${ERRS}" | cut -d: -f2 | sort -nu | head -n 12 | while read -r L; do
-              S=$(( L > 1 ? L - 1 : 1 )); E=$(( L + 1 ))
-              echo "[line ${L}]"
-              sed -n "${S},${E}p" "$FILE" | cat -A | nl -ba -v "$S" | cut -c1-200
-            done
-          done
-
-      - name: Verify APK exists
         shell: bash
         run: |
           set -euo pipefail
-          APK="$(find app/build/outputs/apk -name '*.apk' | head -n 1 || true)"
-          if [[ -z "${APK}" ]]; then
-            echo "ERROR: No APK found!"
-            exit 1
-          fi
-          echo "APK found: ${APK}"
-          ls -la "${APK}"
+          LOG="ci-logs/final.log"
+          [ -f "$LOG" ] || LOG="ci-logs/attempt1.log"
+          [ -f "$LOG" ] || { echo "No Gradle log found."; exit 0; }
 
-      - name: Upload Debug APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: autopilot-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
+          {
+            echo "### Build Failed — Exact Compiler Errors"
+            echo '```text'
+            grep -E '^e: |FAILURE:|> Task .* FAILED' "$LOG" | head -n 40 || true
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
 
-      - name: Upload build logs
-        if: always()
+          echo "=== Exact offending lines ==="
+          python3 - "$LOG" "${GITHUB_WORKSPACE}" <<'PY'
+          import os, pathlib, re, sys
+
+          log_path = pathlib.Path(sys.argv[1])
+          ws = sys.argv[2].rstrip('/') + '/'
+          txt = log_path.read_text(encoding='utf-8', errors='replace')
+          pat = re.compile(r'e:\s+file://([^\s:]+\.(?:kt|java)):(\d+):(\d+)\s+(.+)')
+          seen = set()
+          summary_chunks = []
+
+          for m in pat.finditer(txt):
+              raw_path, ln_s, col_s, msg = m.group(1), m.group(2), m.group(3), m.group(4)
+              ln, col = int(ln_s), int(col_s)
+              rel = raw_path[len(ws):] if raw_path.startswith(ws) else raw_path.lstrip('/')
+              key = (rel, ln, col)
+              if key in seen:
+                  continue
+              seen.add(key)
+              p = pathlib.Path(rel)
+              header = f"\n--- {rel}:{ln}:{col} | {msg} ---"
+              print(header)
+              chunk = [header]
+              if p.exists():
+                  lines = p.read_text(encoding='utf-8', errors='replace').splitlines()
+                  lo = max(0, ln - 3)
+                  hi = min(len(lines), ln + 2)
+                  for i in range(lo, hi):
+                      mark = '>>>' if (i + 1) == ln else '   '
+                      row = f"{mark} {i+1:4d} | {lines[i]}"
+                      print(row)
+                      chunk.append(row)
+                      if (i + 1) == ln:
+                          ptr = ' ' * (11 + max(0, col - 1)) + '^'
+                          print(ptr)
+                          chunk.append(ptr)
+                          bad_chars = [(j + 1, hex(ord(c))) for j, c in enumerate(lines[i]) if ord(c) > 127 or (ord(c) < 32 and c != '\t')]
+                          if bad_chars:
+                              w = f"Non-ASCII/control chars on line {ln}: {bad_chars[:12]}"
+                              print(w)
+                              chunk.append(w)
+              else:
+                  print(f"(file not found: {rel})")
+              if len(summary_chunks) < 12:
+                  summary_chunks.append('\n'.join(chunk))
+
+          summary_file = os.environ.get('GITHUB_STEP_SUMMARY')
+          if summary_file and summary_chunks:
+              with open(summary_file, 'a', encoding='utf-8') as sf:
+                  sf.write("\n### Offending Source Lines\n```kotlin\n")
+                  sf.write('\n'.join(summary_chunks))
+                  sf.write("\n```\n")
+          PY
+
+      - name: Upload build logs (on failure)
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: build-logs
-          path: ${{ runner.temp }}/logs/*.log
+          path: ci-logs/
           if-no-files-found: ignore
+          retention-days: 7
 
-      - name: Upload files that failed to compile
+      - name: Collect failing Kotlin files (on failure)
+        if: failure()
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p failing-src
+          LOG="ci-logs/final.log"
+          [ -f "$LOG" ] || LOG="ci-logs/attempt1.log"
+          if [ -f "$LOG" ]; then
+            grep -oE 'file:///[^:]+\.(kt|java)' "$LOG" | \
+              sed -E "s|^file://${GITHUB_WORKSPACE}/||; s|^file:///||" | sort -u | \
+              while IFS= read -r rel; do
+                [ -f "$rel" ] && cp --parents "$rel" failing-src/ || true
+              done
+          fi
+
+      - name: Upload failing sources artifact (on failure)
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: failing-sources
-          path: ${{ runner.temp }}/failing-src/*
+          path: failing-src/
           if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Verify APK exists & compute SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "${APK}" ]; then
+            echo "::error::app-debug.apk not found at ${APK}"
+            find app/build/outputs -maxdepth 4 2>/dev/null || true
+            exit 1
+          fi
+          SHA="$(sha256sum "${APK}" | awk '{print $1}')"
+          SIZE="$(du -h "${APK}" | awk '{print $1}')"
+          echo "${SHA}  app-debug.apk" > "app/build/outputs/apk/debug/app-debug.apk.sha256"
+          echo "APK ready: ${APK} (${SIZE})"
+          echo "SHA-256: ${SHA}"
+          {
+            echo "### Build Succeeded — AutoPilot Debug APK"
+            echo "- **Size:** ${SIZE}"
+            echo "- **SHA-256:** \`${SHA}\`"
+          } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+
+      - name: Upload Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: AutoPilot-Debug-APK
+          path: |
+            app/build/outputs/apk/debug/app-debug.apk
+            app/build/outputs/apk/debug/app-debug.apk.sha256
+          if-no-files-found: error
+          retention-days: 14
