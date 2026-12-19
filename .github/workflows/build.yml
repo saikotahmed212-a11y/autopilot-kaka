@@ -92,14 +92,234 @@ jobs:
           printf 'sdk.dir=%s\n' "${SDK_DIR}" > local.properties
           echo "Wrote local.properties -> sdk.dir=${SDK_DIR}"
 
-      - name: Sanitize Kotlin/Java sources (BOM, NBSP, zero-width, CRLF)
+      - name: Sanitize sources (BOM, NBSP, zero-width, CRLF)
+        run: |
+          set -eu
+          for d in app/src src; do
+            [ -d "$d" ] || continue
+            find "$d" -type f \( -name '*.kt' -o -name '*.kts' -o -name '*.java' -o -name '*.xml' \) -print0 \
+              | LC_ALL=C xargs -0 -r sed -i 's/\xEF\xBB\xBF//g; s/\xC2\xA0/ /g; s/\xE2\x80\x8B//g; s/\xE2\x80\x8C//g; s/\xE2\x80\x8D//g; s/\xE2\x81\xA0//g; s/\r$//'
+          done
+          echo "Sanitize done."
+
+      - name: Fix broken quotes like ""64"" in Kotlin
+        run: |
+          set -eu
+          for d in app/src src; do
+            [ -d "$d" ] || continue
+            find "$d" -type f -name '*.kt' -print0 \
+              | xargs -0 -r perl -i -pe 's/(?<!["\\])""([A-Za-z0-9_.\-]+)""(?!")/"\\"$1\\""/g'
+          done
+          echo "Quote fix done."
+          grep -rn 'secChUaBitness' app/src --include='*.kt' || true
+
+      - name: Fix KSP plugin version for Kotlin 2.0.21
+        run: |
+          set -eu
+          find . -maxdepth 4 -type f \( -name '*.gradle' -o -name '*.gradle.kts' -o -name '*.toml' \) -not -path './.git/*' -not -path './.gradle/*' -not -path './build/*' -print0 \
+            | while IFS= read -r -d '' f; do
+                if grep -qE 'com\.google\.devtools\.ksp' "$f" && ! grep -qE 'ksp[^0-9]*2\.0\.21-' "$f"; then
+                  echo "Updating KSP version in $f"
+                  sed -i -E 's/(com\.google\.devtools\.ksp[^0-9]*)[0-9]+\.[0-9]+\.[0-9]+-[0-9]+\.[0-9]+\.[0-9]+/\12.0.21-1.0.28/; s/(ksp[ \t]*=[ \t]*")[0-9]+\.[0-9]+\.[0-9]+-[0-9]+\.[0-9]+\.[0-9]+"/\12.0.21-1.0.28"/' "$f"
+                fi
+              done
+
+      - name: Ensure Gradle Wrapper exists
         run: |
           set -euo pipefail
-          python3 - <<'PYEOF'
-          import pathlib
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+            echo "Gradle wrapper found."
+            exit 0
+          fi
+          echo "Generating Gradle wrapper 8.10.2..."
+          gradle wrapper --gradle-version 8.10.2
+          chmod +x ./gradlew
 
-          roots = [p for p in [pathlib.Path("app/src"), pathlib.Path("src")] if p.exists()]
-          changed = 0
-          for root in roots:
-              for path in root.rglob("*"):
-                  if not path.is_file() or path.suffix not in (".kt", ".kts", ".jav
+      - name: Build Debug APK (with smart fallback)
+        run: |
+          set -euo pipefail
+          mkdir -p ci-logs
+
+          BAK="$(mktemp -d)"
+          while IFS= read -r -d '' f; do
+            cp --parents "$f" "${BAK}/"
+          done < <(find . -maxdepth 4 -type f \( -name '*.gradle' -o -name '*.gradle.kts' -o -name '*.toml' \) -not -path './.git/*' -not -path './.gradle/*' -not -path './build/*' -print0)
+
+          echo "=== Strategy A: Pinning OkHttp -> 4.12.0 ==="
+          while IFS= read -r -d '' f; do
+            sed -i -E 's/(com\.squareup\.okhttp3:(okhttp|okhttp-dnsoverhttps|logging-interceptor|okhttp-bom)):[0-9][A-Za-z0-9._-]*/\1:4.12.0/g' "$f"
+            case "$f" in
+              *.toml) sed -i -E 's/(^okhttp[ \t]*=[ \t]*")[^"]*"/\14.12.0"/' "$f" ;;
+            esac
+          done < <(find . -maxdepth 4 -type f \( -name '*.gradle' -o -name '*.gradle.kts' -o -name '*.toml' \) -not -path './.git/*' -not -path './.gradle/*' -not -path './build/*' -print0)
+
+          if [ -d app/src ]; then
+            HAS_EXISTING_SHIM=0
+            if grep -rqE 'fun[[:space:]]+(OkHttpClient\.Builder\.)?dns[[:space:]]*\(|fun[[:space:]]+Dns[[:space:]]*\(' app/src --include='*.kt' 2>/dev/null; then
+              HAS_EXISTING_SHIM=1
+              echo "Existing DNS shim detected - skipping auto-generated shim."
+            fi
+
+            if [ "$HAS_EXISTING_SHIM" -eq 0 ]; then
+              MATCHES="$(grep -rlP '\.dns\s*\{|(?<![\w.])Dns\s*\{' app/src --include='*.kt' 2>/dev/null || true)"
+              if [ -n "$MATCHES" ]; then
+                echo "=== Adding OkHttp 4 DNS compatibility shims ==="
+                SEEN_DIRS=""
+                while IFS= read -r f; do
+                  [ -n "$f" ] || continue
+                  DIR="$(dirname "$f")"
+                  case ":$SEEN_DIRS:" in
+                    *":$DIR:"*) continue ;;
+                  esac
+                  SEEN_DIRS="${SEEN_DIRS}:${DIR}"
+                  PKG="$(grep -m1 -E '^package ' "$f" | sed -E 's/package[[:space:]]+([^[:space:];]+).*/\1/' || true)"
+                  [ -n "$PKG" ] || continue
+                  SHIM="${DIR}/CiOkHttpShims.kt"
+                  if [ ! -f "$SHIM" ]; then
+                    {
+                      printf 'package %s\n\n' "$PKG"
+                      printf 'import java.net.InetAddress\n'
+                      printf 'import okhttp3.Dns\n'
+                      printf 'import okhttp3.OkHttpClient\n\n'
+                      printf 'internal fun OkHttpClient.Builder.dns(block: (String) -> List<InetAddress>): OkHttpClient.Builder =\n'
+                      printf '    dns(object : Dns { override fun lookup(hostname: String): List<InetAddress> = block(hostname) })\n\n'
+                      printf 'internal fun Dns(block: (String) -> List<InetAddress>): Dns =\n'
+                      printf '    object : Dns { override fun lookup(hostname: String): List<InetAddress> = block(hostname) }\n'
+                    } > "$SHIM"
+                    echo "Created shim: $SHIM"
+                  fi
+                done <<< "$MATCHES"
+              fi
+            fi
+          fi
+
+          echo "=== Attempt 1: Building with OkHttp 4.12.0 + DNS shim ==="
+          set +e
+          ./gradlew :app:assembleDebug --no-daemon --stacktrace -x lintDebug -x testDebugUnitTest 2>&1 | tee ci-logs/attempt1.log
+          RC=${PIPESTATUS[0]}
+          set -e
+
+          if [ "$RC" -eq 0 ]; then
+            echo "SUCCESS with Attempt 1!"
+            cp ci-logs/attempt1.log ci-logs/final.log
+            rm -rf "${BAK}"
+            exit 0
+          fi
+
+          HAS_SHIM_ERR=0
+          HAS_META_ERR=0
+          HAS_KOTLIN_SRC_ERR=0
+          grep -qE 'CiOkHttpShims\.kt|Overload resolution ambiguity.*Dns' ci-logs/attempt1.log && HAS_SHIM_ERR=1 || true
+          grep -qiE 'incompatible version of Kotlin|metadata version|Could not resolve.*okhttp' ci-logs/attempt1.log && HAS_META_ERR=1 || true
+          grep -qE '^e: file://.*\.kt:' ci-logs/attempt1.log && HAS_KOTLIN_SRC_ERR=1 || true
+
+          if [ "$HAS_KOTLIN_SRC_ERR" -eq 1 ] && [ "$HAS_SHIM_ERR" -eq 0 ] && [ "$HAS_META_ERR" -eq 0 ]; then
+            echo "::error::Kotlin source errors detected in Attempt 1. Keeping Attempt 1 log intact (not deleting CiOkHttpShims.kt)."
+            cp ci-logs/attempt1.log ci-logs/final.log
+            rm -rf "${BAK}"
+            exit "$RC"
+          fi
+
+          echo "=== Strategy B: Retrying with fallback ==="
+          if [ "$HAS_META_ERR" -eq 1 ]; then
+            echo "Restoring original Gradle files due to OkHttp/metadata error..."
+            cp -a "${BAK}/." "./"
+          fi
+          rm -rf "${BAK}"
+
+          if [ "$HAS_SHIM_ERR" -eq 1 ]; then
+            echo "Removing CiOkHttpShims.kt due to shim conflict..."
+            find app/src -name 'CiOkHttpShims.kt' -delete 2>/dev/null || true
+          fi
+
+          set +e
+          ./gradlew :app:assembleDebug --no-daemon --stacktrace -x lintDebug -x testDebugUnitTest \
+            -Pkotlin.compiler.execution.strategy=in-process 2>&1 | tee ci-logs/attempt2.log
+          RC=${PIPESTATUS[0]}
+          set -e
+          cp ci-logs/attempt2.log ci-logs/final.log
+          exit "$RC"
+
+      - name: Show offending source lines (on failure)
+        if: failure()
+        run: |
+          set +e
+          LOG="ci-logs/final.log"
+          [ -f "$LOG" ] || LOG="ci-logs/attempt1.log"
+          [ -f "$LOG" ] || { echo "No build log found."; exit 0; }
+          WS="${GITHUB_WORKSPACE}"
+          {
+            echo "## Build Failed - Exact Compiler Errors"
+            echo '```text'
+            grep -E '^e: |FAILURE:|> Task .* FAILED' "$LOG" | sed "s|file://${WS}/||g" | head -n 80
+            echo '```'
+            echo "## Offending Source Lines"
+          } >> "${GITHUB_STEP_SUMMARY}"
+          grep -E '^e: file://' "$LOG" | sort -u | head -n 30 | while IFS= read -r line; do
+            f="$(echo "$line" | sed -E 's#^e: file://([^:]+):([0-9]+):([0-9]+).*#\1#')"
+            n="$(echo "$line" | sed -E 's#^e: file://([^:]+):([0-9]+):([0-9]+).*#\2#')"
+            [ -f "$f" ] || continue
+            lo=$((n-2))
+            [ "$lo" -lt 1 ] && lo=1
+            {
+              echo "**${f#${WS}/}:${n}**"
+              echo '```kotlin'
+              awk -v s="$lo" -v e="$((n+2))" 'NR>=s && NR<=e {printf "%5d | %s\n", NR, $0}' "$f"
+              echo '```'
+            } >> "${GITHUB_STEP_SUMMARY}"
+          done
+
+      - name: Upload build logs (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-failure-logs
+          path: ci-logs/
+          if-no-files-found: ignore
+
+      - name: Collect failing Kotlin files (on failure)
+        if: failure()
+        run: |
+          set +e
+          mkdir -p failing-sources
+          LOG="ci-logs/final.log"
+          [ -f "$LOG" ] || LOG="ci-logs/attempt1.log"
+          [ -f "$LOG" ] || exit 0
+          grep -oE 'file://[^[:space:]:]+\.kt' "$LOG" | sed 's#^file://##' | sort -u | while IFS= read -r f; do
+            if [ -f "$f" ]; then
+              rel="${f#${GITHUB_WORKSPACE}/}"
+              mkdir -p "failing-sources/$(dirname "$rel")"
+              cp "$f" "failing-sources/$rel"
+            fi
+          done
+          ls -laR failing-sources || true
+
+      - name: Upload failing sources artifact (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failing-kotlin-sources
+          path: failing-sources/
+          if-no-files-found: ignore
+
+      - name: Verify APK exists & compute SHA-256
+        run: |
+          set -euo pipefail
+          APK_PATH="$(find app/build/outputs/apk/debug -maxdepth 2 -type f -name '*.apk' | head -n1 || true)"
+          if [ -z "${APK_PATH}" ]; then
+            echo "::error::Debug APK not found under app/build/outputs/apk/debug"
+            exit 1
+          fi
+          echo "Found APK: ${APK_PATH}"
+          ls -lh "${APK_PATH}"
+          sha256sum "${APK_PATH}" | tee apk-sha256.txt
+
+      - name: Upload Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: AutoPilot-Debug-APK
+          path: |
+            app/build/outputs/apk/debug/*.apk
+            apk-sha256.txt
+          if-no-files-found: error
