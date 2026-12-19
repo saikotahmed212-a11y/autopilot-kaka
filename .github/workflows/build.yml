@@ -35,6 +35,7 @@ jobs:
             if [ -d "app" ]; then
               ROOT_FOUND=1
               ROOT_TS=$(git log -1 --format=%ct -- settings.gradle.kts settings.gradle app 2>/dev/null || echo 0)
+              ROOT_TS="${ROOT_TS:-0}"
             fi
           fi
 
@@ -43,6 +44,7 @@ jobs:
           while IFS= read -r z; do
             [ -n "$z" ] || continue
             ts=$(git log -1 --format=%ct -- "$z" 2>/dev/null || echo 0)
+            ts="${ts:-0}"
             if [ "$ts" -gt "$NEWEST_ZIP_TS" ]; then
               NEWEST_ZIP_TS="$ts"
               NEWEST_ZIP="$z"
@@ -104,15 +106,40 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK 35 components
+      - name: Setup Android SDK 35 (using preinstalled sdkmanager)
         shell: bash
         run: |
           set -euo pipefail
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "Using Android SDK at: ${SDK_ROOT}"
+
+          SDKMANAGER=""
+          for candidate in \
+            "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" \
+            "$(command -v sdkmanager || true)"; do
+            if [ -n "${candidate}" ] && [ -x "${candidate}" ]; then
+              SDKMANAGER="${candidate}"
+              break
+            fi
+          done
+
+          if [ -z "${SDKMANAGER}" ]; then
+            SDKMANAGER="$(find "${SDK_ROOT}/cmdline-tools" -maxdepth 3 -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+
+          if [ -z "${SDKMANAGER}" ] || [ ! -x "${SDKMANAGER}" ]; then
+            echo "::error::sdkmanager not found under ${SDK_ROOT}."
+            exit 1
+          fi
+
+          echo "Using sdkmanager: ${SDKMANAGER}"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "${GITHUB_ENV}"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "${GITHUB_ENV}"
+          echo "$(dirname "${SDKMANAGER}")" >> "${GITHUB_PATH}"
+          echo "${SDK_ROOT}/platform-tools" >> "${GITHUB_PATH}"
+
+          yes | "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" --licenses >/dev/null 2>&1 || true
+          "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -124,14 +151,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          echo "sdk.dir=${ANDROID_SDK_ROOT}" > local.properties
+          echo "sdk.dir=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}" > local.properties
 
       - name: Sanitize Kotlin/Java sources (BOM, NBSP, zero-width, CRLF)
         shell: bash
         run: |
           set -euo pipefail
           [ -d app/src ] || exit 0
-          find app/src -type f \( -name '*.kt' -o -name '*.kts' -o -name '*.java' -o -name '*.xml' \) -print0 | \
+          find app/src -type f \(-name '*.kt' -o -name '*.kts' -o -name '*.java' -o -name '*.xml'\) -print0 | \
             xargs -0 -r perl -CSD -pi -e '
               s/^\x{FEFF}// if $. == 1;
               s/\r\n/\n/g;
@@ -319,7 +346,7 @@ jobs:
               echo "Updating KSP in $f -> 2.0.21-1.0.28"
               sed -i 's/2\.0\.21-1\.0\.27/2.0.21-1.0.28/g' "$f"
             fi
-          done < <(find . -maxdepth 4 \( -name '*.gradle' -o -name '*.gradle.kts' -o -name '*.toml' \) ! -path './.git/*' ! -path './.gradle/*' ! -path './build/*' -print0)
+          done < <(find . -maxdepth 4 \(-name '*.gradle' -o -name '*.gradle.kts' -o -name '*.toml'\) ! -path './.git/*' ! -path './.gradle/*' ! -path './build/*' -print0)
 
       - name: Ensure Gradle Wrapper exists
         shell: bash
@@ -354,19 +381,19 @@ jobs:
           BAK="$(mktemp -d)"
           while IFS= read -r -d '' f; do
             cp --parents "$f" "${BAK}/"
-          done < <(find . -maxdepth 4 \( -name '*.gradle' -o -name '*.gradle.kts' -o -name '*.toml' \) ! -path './.git/*' ! -path './.gradle/*' ! -path './build/*' -print0)
+          done < <(find . -maxdepth 4 \(-name '*.gradle' -o -name '*.gradle.kts' -o -name '*.toml'\) ! -path './.git/*' ! -path './.gradle/*' ! -path './build/*' -print0)
 
           echo "=== Strategy A: Checking OkHttp versions in Gradle files ==="
           while IFS= read -r -d '' f; do
             if grep -qE 'com\.squareup\.okhttp3:(okhttp|okhttp-dnsoverhttps|logging-interceptor|okhttp-bom):' "$f"; then
               echo "Pinning OkHttp artifacts in $f -> 4.12.0"
-              sed -i -E 's#(com\.squareup\.okhttp3:(okhttp|okhttp-dnsoverhttps|logging-interceptor|okhttp-bom):)[0-9][^"'"'"']*#\14.12.0#g' "$f"
+              sed -i -E 's#(com\.squareup\.okhttp3:(okhttp|okhttp-dnsoverhttps|logging-interceptor|okhttp-bom)):[0-9][^"'"'"']*#\1:4.12.0#g' "$f"
             fi
             if [[ "$f" == *.toml ]] && grep -qE '^\s*okhttp\s*=\s*"5\.' "$f"; then
               echo "Pinning okhttp version catalog entry in $f -> 4.12.0"
               sed -i -E 's#^(\s*okhttp\s*=\s*)"5\.[^"]*"#\1"4.12.0"#g' "$f"
             fi
-          done < <(find . -maxdepth 4 \( -name '*.gradle' -o -name '*.gradle.kts' -o -name '*.toml' \) ! -path './.git/*' ! -path './.gradle/*' ! -path './build/*' -print0)
+          done < <(find . -maxdepth 4 \(-name '*.gradle' -o -name '*.gradle.kts' -o -name '*.toml'\) ! -path './.git/*' ! -path './.gradle/*' ! -path './build/*' -print0)
 
           if [ -d app/src ]; then
             HAS_EXISTING_SHIM=0
