@@ -76,7 +76,10 @@ jobs:
             if [ -f "${TMP_DIR}/settings.gradle.kts" ] || [ -f "${TMP_DIR}/settings.gradle" ]; then
               SRC_ROOT="$TMP_DIR"
             else
-              FIRST_SETTINGS="$(find "$TMP_DIR" -maxdepth 4 \( -name "settings.gradle.kts" -o -name "settings.gradle" \) | head -n 1 || true)"
+              FIRST_SETTINGS="$(find "$TMP_DIR" -maxdepth 4 -type f -name "settings.gradle.kts" | head -n 1 || true)"
+              if [ -z "$FIRST_SETTINGS" ]; then
+                FIRST_SETTINGS="$(find "$TMP_DIR" -maxdepth 4 -type f -name "settings.gradle" | head -n 1 || true)"
+              fi
               if [ -n "$FIRST_SETTINGS" ]; then
                 SRC_ROOT="$(dirname "$FIRST_SETTINGS")"
               fi
@@ -157,14 +160,28 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [ -d app/src ] || exit 0
-          find app/src -type f \(-name '*.kt' -o -name '*.kts' -o -name '*.java' -o -name '*.xml'\) -print0 | \
-            xargs -0 -r perl -CSD -pi -e '
-              s/^\x{FEFF}// if $. == 1;
-              s/\r\n/\n/g;
-              s/\x{00A0}/ /g;
-              s/[\x{200B}-\x{200D}\x{2060}\x{FEFF}]//g;
-            '
+          python3 - <<'PY'
+          import pathlib, re
+
+          root = pathlib.Path("app/src")
+          exts = {".kt", ".kts", ".java", ".xml"}
+          zw = re.compile(r"[\u200B-\u200D\u2060\uFEFF]")
+          count = 0
+
+          if root.exists():
+              for p in sorted(root.rglob("*")):
+                  if p.is_file() and p.suffix in exts:
+                      with p.open("r", encoding="utf-8", errors="replace", newline="") as f:
+                          orig = f.read()
+                      cleaned = orig.replace("\r\n", "\n").replace("\r", "\n").replace("\u00A0", " ")
+                      cleaned = zw.sub("", cleaned)
+                      if cleaned != orig:
+                          with p.open("w", encoding="utf-8", newline="\n") as f:
+                              f.write(cleaned)
+                          count += 1
+
+          print(f"Sanitized files: {count}")
+          PY
 
       - name: Auto-fix unescaped quote literals in Kotlin
         shell: bash
@@ -342,11 +359,15 @@ jobs:
         run: |
           set -euo pipefail
           while IFS= read -r -d '' f; do
-            if grep -q '2\.0\.21-1\.0\.27' "$f"; then
-              echo "Updating KSP in $f -> 2.0.21-1.0.28"
-              sed -i 's/2\.0\.21-1\.0\.27/2.0.21-1.0.28/g' "$f"
-            fi
-          done < <(find . -maxdepth 4 \(-name '*.gradle' -o -name '*.gradle.kts' -o -name '*.toml'\) ! -path './.git/*' ! -path './.gradle/*' ! -path './build/*' -print0)
+            case "$f" in
+              *.gradle|*.gradle.kts|*.toml)
+                if grep -q '2\.0\.21-1\.0\.27' "$f"; then
+                  echo "Updating KSP in $f -> 2.0.21-1.0.28"
+                  sed -i 's/2\.0\.21-1\.0\.27/2.0.21-1.0.28/g' "$f"
+                fi
+                ;;
+            esac
+          done < <(find . -maxdepth 4 -type f ! -path './.git/*' ! -path './.gradle/*' ! -path './build/*' -print0)
 
       - name: Ensure Gradle Wrapper exists
         shell: bash
@@ -380,20 +401,28 @@ jobs:
 
           BAK="$(mktemp -d)"
           while IFS= read -r -d '' f; do
-            cp --parents "$f" "${BAK}/"
-          done < <(find . -maxdepth 4 \(-name '*.gradle' -o -name '*.gradle.kts' -o -name '*.toml'\) ! -path './.git/*' ! -path './.gradle/*' ! -path './build/*' -print0)
+            case "$f" in
+              *.gradle|*.gradle.kts|*.toml)
+                cp --parents "$f" "${BAK}/"
+                ;;
+            esac
+          done < <(find . -maxdepth 4 -type f ! -path './.git/*' ! -path './.gradle/*' ! -path './build/*' -print0)
 
           echo "=== Strategy A: Checking OkHttp versions in Gradle files ==="
           while IFS= read -r -d '' f; do
-            if grep -qE 'com\.squareup\.okhttp3:(okhttp|okhttp-dnsoverhttps|logging-interceptor|okhttp-bom):' "$f"; then
-              echo "Pinning OkHttp artifacts in $f -> 4.12.0"
-              sed -i -E 's#(com\.squareup\.okhttp3:(okhttp|okhttp-dnsoverhttps|logging-interceptor|okhttp-bom)):[0-9][^"'"'"']*#\1:4.12.0#g' "$f"
-            fi
-            if [[ "$f" == *.toml ]] && grep -qE '^\s*okhttp\s*=\s*"5\.' "$f"; then
-              echo "Pinning okhttp version catalog entry in $f -> 4.12.0"
-              sed -i -E 's#^(\s*okhttp\s*=\s*)"5\.[^"]*"#\1"4.12.0"#g' "$f"
-            fi
-          done < <(find . -maxdepth 4 \(-name '*.gradle' -o -name '*.gradle.kts' -o -name '*.toml'\) ! -path './.git/*' ! -path './.gradle/*' ! -path './build/*' -print0)
+            case "$f" in
+              *.gradle|*.gradle.kts|*.toml)
+                if grep -qE 'com\.squareup\.okhttp3:(okhttp|okhttp-dnsoverhttps|logging-interceptor|okhttp-bom):' "$f"; then
+                  echo "Pinning OkHttp artifacts in $f -> 4.12.0"
+                  sed -i -E 's#(com\.squareup\.okhttp3:(okhttp|okhttp-dnsoverhttps|logging-interceptor|okhttp-bom)):[0-9][^"'"'"']*#\1:4.12.0#g' "$f"
+                fi
+                if [[ "$f" == *.toml ]] && grep -qE '^\s*okhttp\s*=\s*"5\.' "$f"; then
+                  echo "Pinning okhttp version catalog entry in $f -> 4.12.0"
+                  sed -i -E 's#^(\s*okhttp\s*=\s*)"5\.[^"]*"#\1"4.12.0"#g' "$f"
+                fi
+                ;;
+            esac
+          done < <(find . -maxdepth 4 -type f ! -path './.git/*' ! -path './.gradle/*' ! -path './build/*' -print0)
 
           if [ -d app/src ]; then
             HAS_EXISTING_SHIM=0
@@ -576,7 +605,7 @@ jobs:
           LOG="ci-logs/final.log"
           [ -f "$LOG" ] || LOG="ci-logs/attempt1.log"
           if [ -f "$LOG" ]; then
-            grep -oE 'file:///[^:]+\.(kt|java)' "$LOG" | \
+            (grep -oE 'file:///[^:]+\.(kt|java)' "$LOG" || true) | \
               sed -E "s|^file://${GITHUB_WORKSPACE}/||; s|^file:///||" | sort -u | \
               while IFS= read -r rel; do
                 [ -f "$rel" ] && cp --parents "$rel" failing-src/ || true
