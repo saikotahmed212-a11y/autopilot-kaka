@@ -156,6 +156,16 @@ jobs:
             cat "${DIR}/CiOkHttpShims.kt"
           done
 
+      - name: Sanitize Kotlin/Java sources (invisible characters, BOM, CRLF)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Copy-pasted code often carries non-breaking spaces, zero-width chars, a BOM or CRLF
+          # line endings, which the Kotlin parser reports as "Unexpected tokens".
+          find app/src -type f \( -name '*.kt' -o -name '*.java' \) -print0 \
+            | xargs -0 -r perl -CSD -pi -e 's/\x{FEFF}//g; s/[\x{200B}\x{200C}\x{200D}\x{2060}]//g; s/\x{00A0}/ /g; s/\r$//;'
+          echo "Source sanitize done."
+
       - name: Ensure Gradle Wrapper exists
         shell: bash
         run: |
@@ -180,14 +190,41 @@ jobs:
           LOGDIR="${RUNNER_TEMP}/logs"
           mkdir -p "${LOGDIR}"
 
+          run_build() {
+            local name="$1"; shift
+            ./gradlew :app:assembleDebug --no-daemon --console=plain "$@" 2>&1 | tee "${LOGDIR}/${name}.log"
+            return "${PIPESTATUS[0]}"
+          }
+          is_syntax_error() {
+            grep -qE 'Unexpected tokens|Expecting|Name expected|Illegal character|Unclosed' "$1"
+          }
+
           echo "=============== Attempt 1: OkHttp 4.12.0 + shims ==============="
-          if ./gradlew :app:assembleDebug --no-daemon --console=plain 2>&1 | tee "${LOGDIR}/attempt1.log"; then
+          if run_build attempt1; then
             echo "Attempt 1 succeeded."
             exit 0
           fi
 
+          if is_syntax_error "${LOGDIR}/attempt1.log"; then
+            echo
+            echo "=============== Kotlin SYNTAX errors detected in source files ==============="
+            echo "Trying extended cleanup (curly quotes -> straight quotes), then one rebuild."
+            find app/src -type f -name '*.kt' -print0 \
+              | xargs -0 -r perl -CSD -pi -e 's/[\x{2018}\x{2019}]/\x27/g; s/[\x{201C}\x{201D}]/"/g;'
+            if run_build attempt1b; then
+              echo "Attempt 1b succeeded."
+              exit 0
+            fi
+            if is_syntax_error "${LOGDIR}/attempt1b.log"; then
+              echo
+              echo "The source code itself has syntax errors. Changing OkHttp/Kotlin settings cannot fix that."
+              echo "See the 'Show offending source lines' step for the exact lines."
+              exit 1
+            fi
+          fi
+
           echo
-          echo "=============== Attempt 1 failed. Attempt 2: original OkHttp + skip Kotlin metadata check ==============="
+          echo "=============== Attempt 2: original OkHttp + skip Kotlin metadata check ==============="
           BAK="${RUNNER_TEMP}/ci-bak"
           if [[ -d "${BAK}" ]]; then
             cp -a "${BAK}/." ./
@@ -207,12 +244,12 @@ jobs:
           }
           GRADLE
 
-          if ./gradlew :app:assembleDebug --no-daemon --console=plain -I "${INIT}" 2>&1 | tee "${LOGDIR}/attempt2.log"; then
+          if run_build attempt2 -I "${INIT}"; then
             echo "Attempt 2 succeeded."
             exit 0
           fi
 
-          echo "Both attempts failed. See the error summary step."
+          echo "All attempts failed. See the summary steps."
           exit 1
 
       - name: Show compile errors (summary)
@@ -223,7 +260,36 @@ jobs:
             [[ -f "$f" ]] || continue
             echo "################ $(basename "$f") ################"
             grep -nE '^e: |What went wrong|Execution failed|Could not (resolve|find)|Unresolved reference|error:' -A2 "$f" \
-              | sed -E 's#file:///home/runner/work/[^/]+/[^/]+/##' | head -n 120
+              | sed -E 's#file:///home/runner/work/[^/]+/[^/]+/##' | head -n 60
+          done
+
+      - name: Show offending source lines
+        if: failure()
+        shell: bash
+        run: |
+          LOGS=("${RUNNER_TEMP}"/logs/*.log)
+          OUT="${RUNNER_TEMP}/failing-src"
+          mkdir -p "${OUT}"
+          ERRS="${RUNNER_TEMP}/errs.txt"
+          grep -hoE 'e: file:///[^ ]+\.kt:[0-9]+:[0-9]+' "${LOGS[@]}" 2>/dev/null \
+            | sed -E 's#^e: file://##' | sort -u > "${ERRS}" || true
+          if [[ ! -s "${ERRS}" ]]; then
+            echo "No file-level Kotlin errors found."
+            exit 0
+          fi
+          cut -d: -f1 "${ERRS}" | sort -u | while IFS= read -r FILE; do
+            [[ -f "$FILE" ]] || continue
+            cp "$FILE" "${OUT}/" 2>/dev/null || true
+            echo
+            echo "################ ${FILE#*/autopilot-kaka/} ################"
+            echo "--- non-ASCII characters in this file (first 15 lines) ---"
+            grep -nP '[^\x00-\x7F]' "$FILE" | head -n 15 | cat -A | cut -c1-160 || true
+            echo "--- lines with errors (cat -A shows hidden characters: ^I tab, M-BM- = non-breaking space) ---"
+            grep -F "${FILE}:" "${ERRS}" | cut -d: -f2 | sort -nu | head -n 12 | while read -r L; do
+              S=$(( L > 1 ? L - 1 : 1 )); E=$(( L + 1 ))
+              echo "[line ${L}]"
+              sed -n "${S},${E}p" "$FILE" | cat -A | nl -ba -v "$S" | cut -c1-200
+            done
           done
 
       - name: Verify APK exists
@@ -251,4 +317,12 @@ jobs:
         with:
           name: build-logs
           path: ${{ runner.temp }}/logs/*.log
+          if-no-files-found: ignore
+
+      - name: Upload files that failed to compile
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failing-sources
+          path: ${{ runner.temp }}/failing-src/*
           if-no-files-found: ignore
