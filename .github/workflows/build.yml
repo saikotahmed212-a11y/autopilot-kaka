@@ -19,25 +19,40 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Auto-detect project layout or safely extract ZIP
+      - name: Auto-detect project layout or safely extract the NEWEST ZIP
         shell: bash
         run: |
           set -euo pipefail
 
+          # Pick the zip that was committed most recently (ties: the later file name wins).
+          ZIP_FILE=""; BEST=-1
+          while IFS= read -r -d '' z; do
+            ts="$(git log -1 --format=%ct -- "$z" 2>/dev/null || true)"; ts="${ts:-0}"
+            echo "zip candidate: $z (last commit time: $ts)"
+            if (( ts > BEST )) || { (( ts == BEST )) && [[ "$z" > "$ZIP_FILE" ]]; }; then
+              BEST="$ts"; ZIP_FILE="$z"
+            fi
+          done < <(find . -maxdepth 2 -type f -iname '*.zip' ! -path './.git/*' ! -path './.github/*' -print0)
+
           if [[ -f "settings.gradle.kts" && -f "app/build.gradle.kts" ]]; then
-            echo "Direct Android project detected in repository root. Skipping unzip."
-            exit 0
+            ROOT_TS="$(git log -1 --format=%ct -- settings.gradle.kts 2>/dev/null || true)"; ROOT_TS="${ROOT_TS:-0}"
+            if [[ -z "${ZIP_FILE}" || "${ROOT_TS}" -ge "${BEST}" ]]; then
+              echo "Using the Android project that is already in the repository root."
+              exit 0
+            fi
+            echo "A zip is newer than the project in the repository root -> using the zip."
           fi
 
-          ZIP_FILE="$(find . -maxdepth 2 -type f -name '*.zip' ! -path './.git/*' ! -path './.github/*' | head -n 1 || true)"
           if [[ -z "${ZIP_FILE}" ]]; then
             echo "ERROR: No Android project and no .zip archive found!"
             ls -la
             exit 1
           fi
 
-          echo "Found archive: ${ZIP_FILE}"
+          echo "==> Using archive: ${ZIP_FILE}"
           TMP_DIR="$(mktemp -d)"
           unzip -q -o "${ZIP_FILE}" -d "${TMP_DIR}"
 
@@ -45,13 +60,13 @@ jobs:
           if [[ -f "${TMP_DIR}/settings.gradle.kts" && -f "${TMP_DIR}/app/build.gradle.kts" ]]; then
             SRC_ROOT="${TMP_DIR}"
           else
-            FOUND_SETTINGS="$(find "${TMP_DIR}" -maxdepth 3 -type f -name 'settings.gradle.kts' | head -n 1 || true)"
-            if [[ -n "${FOUND_SETTINGS}" ]]; then
+            while IFS= read -r -d '' FOUND_SETTINGS; do
               CANDIDATE="$(dirname "${FOUND_SETTINGS}")"
               if [[ -f "${CANDIDATE}/app/build.gradle.kts" ]]; then
                 SRC_ROOT="${CANDIDATE}"
+                break
               fi
-            fi
+            done < <(find "${TMP_DIR}" -maxdepth 3 -type f -name 'settings.gradle.kts' -print0)
           fi
 
           if [[ -z "${SRC_ROOT}" ]]; then
@@ -124,7 +139,7 @@ jobs:
           set -euo pipefail
           # OkHttp 5 accepts `.dns { host -> ... }` and `Dns { ... }`; OkHttp 4.12 does not.
           # Extension/top-level functions in the same package make that code compile on 4.12.
-          mapfile -t FILES < <(grep -rlE '\.dns[[:space:]]*[({]|(^|[^A-Za-z.])Dns[[:space:]]*[({]' app/src --include=*.kt || true)
+          mapfile -t FILES < <(grep -rnP '\.dns\s*\{|(?<![\w.])Dns\s*\{' app/src --include=*.kt | grep -vP ':\s*Dns\s*\{' | cut -d: -f1 | sort -u || true)
           if [[ ${#FILES[@]} -eq 0 ]]; then
             echo "No lambda-style dns usage found. No shim needed."
             exit 0
@@ -155,6 +170,38 @@ jobs:
             } > "${DIR}/CiOkHttpShims.kt"
             cat "${DIR}/CiOkHttpShims.kt"
           done
+
+      - name: Auto-fix unescaped quote literals in Kotlin (e.g. ""Windows"" -> "\"Windows\"")
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Client-hint values such as ""Windows"" or ""Google Chrome";v="130"" were written without
+          # backslash escapes. Kotlin reads them as broken strings (Unexpected tokens, Expecting ',' ...).
+          # This rewrites them to valid escaped strings. It is idempotent: fixed code is left alone.
+          python3 - <<'PY'
+          import re, pathlib
+
+          BAD = re.compile(r'""(?=[A-Za-z$])(.*?)""(?=,|$|\s+else\b)')
+
+          def fix_line(line):
+              line = line.replace('""""', '"\\"\\""')
+              def repl(m):
+                  inner = m.group(1).replace('\\"', '"').replace('"', '\\"')
+                  return '"\\"' + inner + '\\""'
+              return BAD.sub(repl, line)
+
+          total = 0
+          for p in pathlib.Path("app/src").rglob("*.kt"):
+              src = p.read_text(encoding="utf-8")
+              lines = src.split("\n")
+              new = [fix_line(l) for l in lines]
+              changed = sum(1 for a, b in zip(lines, new) if a != b)
+              if changed:
+                  p.write_text("\n".join(new), encoding="utf-8")
+                  print(f"fixed {changed} line(s) in {p}")
+                  total += changed
+          print("Total lines fixed:", total)
+          PY
 
       - name: Sanitize Kotlin/Java sources (invisible characters, BOM, CRLF)
         shell: bash
