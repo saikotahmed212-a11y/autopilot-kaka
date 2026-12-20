@@ -42,9 +42,7 @@ jobs:
           sdkmanager --sdk_root="$SDK_ROOT" --install \
             "platform-tools" \
             "platforms;android-35" \
-            "platforms;android-34" \
-            "build-tools;35.0.0" \
-            "build-tools;34.0.0" >/dev/null || true
+            "build-tools;35.0.0" >/dev/null || true
 
       - name: Extract project archive
         shell: bash
@@ -69,44 +67,171 @@ jobs:
             rm -f "$INNER"
           done
 
-          echo "---- Archive contents (top 4 levels) ----"
-          find _src -maxdepth 4 | head -n 80
-          echo "-----------------------------------------"
-
-          SETTINGS=$(find _src \( -name "settings.gradle.kts" -o -name "settings.gradle" \) | awk '{print length, $0}' | sort -n | head -n 1 | cut -d' ' -f2- || true)
-
-          if [ -n "$SETTINGS" ]; then
-            PROJECT_DIR=$(dirname "$SETTINGS")
-          else
-            APPBUILD=$(find _src \( -path "*/app/build.gradle.kts" -o -path "*/app/build.gradle" \) | awk '{print length, $0}' | sort -n | head -n 1 | cut -d' ' -f2- || true)
-            if [ -z "$APPBUILD" ]; then
-              echo "ERROR: No Gradle project found. See file list above."
-              exit 1
-            fi
-            PROJECT_DIR=$(dirname "$(dirname "$APPBUILD")")
-            echo "No settings.gradle, generating one in: $PROJECT_DIR"
-            cat > "$PROJECT_DIR/settings.gradle.kts" << 'EOF'
-          pluginManagement {
-              repositories {
-                  google()
-                  mavenCentral()
-                  gradlePluginPortal()
-              }
-          }
-          dependencyResolutionManagement {
-              repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
-              repositories {
-                  google()
-                  mavenCentral()
-              }
-          }
-          rootProject.name = "AutoPilot"
-          include(":app")
-          EOF
+          MANIFEST=$(find _src -path "*/app/src/main/AndroidManifest.xml" | awk '{print length, $0}' | sort -n | head -n 1 | cut -d' ' -f2- || true)
+          if [ -z "$MANIFEST" ]; then
+            echo "ERROR: app/src/main/AndroidManifest.xml not found. File list:"
+            find _src | head -n 150
+            exit 1
           fi
-
+          PROJECT_DIR=$(dirname "$(dirname "$(dirname "$(dirname "$MANIFEST")")")")
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
           echo "Project dir: $PROJECT_DIR"
+          echo "---- Project files ----"
+          find "$PROJECT_DIR" -maxdepth 7 -type f | head -n 150
+
+      - name: Generate Gradle files if missing
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - << 'PYEOF'
+          import os, re, sys
+          os.chdir(os.environ["PROJECT_DIR"])
+
+          has_settings = os.path.exists("settings.gradle.kts") or os.path.exists("settings.gradle")
+          has_app = os.path.exists("app/build.gradle.kts") or os.path.exists("app/build.gradle")
+          if has_settings and has_app:
+              print("Gradle files already exist, skipping generation")
+              sys.exit(0)
+
+          code = ""
+          for root, _, files in os.walk("app/src"):
+              for f in files:
+                  if f.endswith((".kt", ".java")):
+                      p = os.path.join(root, f)
+                      code += open(p, encoding="utf-8", errors="ignore").read() + "\n"
+
+          mpath = "app/src/main/AndroidManifest.xml"
+          manifest = open(mpath, encoding="utf-8", errors="ignore").read()
+          m = re.search(r'<manifest[^>]*?\spackage\s*=\s*"([^"]+)"', manifest, re.S)
+          pkg = m.group(1) if m else None
+          if m:
+              head_end = manifest.index(">", manifest.index("<manifest"))
+              head = manifest[:head_end]
+              head = re.sub(r'\spackage\s*=\s*"[^"]+"', '', head, count=1)
+              open(mpath, "w", encoding="utf-8").write(head + manifest[head_end:])
+          if not pkg:
+              pk = re.findall(r'^package\s+([\w.]+)', code, re.M)
+              pkg = min(pk, key=lambda s: (s.count("."), len(s))) if pk else "com.autopilot.app"
+          print("Package:", pkg)
+
+          compose = "androidx.compose" in code
+          viewbinding = ".databinding." in code
+
+          mapping = [
+              ("okhttp3", "com.squareup.okhttp3:okhttp:4.12.0"),
+              ("com.google.gson", "com.google.code.gson:gson:2.11.0"),
+              ("kotlinx.coroutines", "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1"),
+              ("androidx.appcompat", "androidx.appcompat:appcompat:1.7.0"),
+              ("com.google.android.material", "com.google.android.material:material:1.12.0"),
+              ("androidx.constraintlayout", "androidx.constraintlayout:constraintlayout:2.1.4"),
+              ("androidx.recyclerview", "androidx.recyclerview:recyclerview:1.3.2"),
+              ("androidx.cardview", "androidx.cardview:cardview:1.0.0"),
+              ("androidx.fragment", "androidx.fragment:fragment-ktx:1.8.5"),
+              ("androidx.activity", "androidx.activity:activity-ktx:1.9.3"),
+              ("androidx.lifecycle", "androidx.lifecycle:lifecycle-runtime-ktx:2.8.7"),
+              ("androidx.lifecycle.viewmodel", "androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.7"),
+              ("androidx.work", "androidx.work:work-runtime-ktx:2.9.1"),
+              ("androidx.datastore", "androidx.datastore:datastore-preferences:1.1.1"),
+              ("androidx.preference", "androidx.preference:preference-ktx:1.2.1"),
+              ("androidx.documentfile", "androidx.documentfile:documentfile:1.0.1"),
+              ("androidx.swiperefreshlayout", "androidx.swiperefreshlayout:swiperefreshlayout:1.1.0"),
+              ("androidx.localbroadcastmanager", "androidx.localbroadcastmanager:localbroadcastmanager:1.1.0"),
+              ("androidx.navigation", "androidx.navigation:navigation-compose:2.8.4" if compose else "androidx.navigation:navigation-fragment-ktx:2.8.4"),
+          ]
+          deps = ["androidx.core:core-ktx:1.13.1"]
+          for prefix, coord in mapping:
+              if re.search(r'^\s*import\s+' + re.escape(prefix), code, re.M) or re.search(r'import\s+' + re.escape(prefix), code):
+                  deps.append(coord)
+          if compose:
+              deps += [
+                  "androidx.activity:activity-compose:1.9.3",
+                  "androidx.compose.ui:ui",
+                  "androidx.compose.ui:ui-graphics",
+                  "androidx.compose.ui:ui-tooling-preview",
+                  "androidx.compose.material3:material3",
+                  "androidx.compose.material:material-icons-extended",
+                  "androidx.lifecycle:lifecycle-runtime-compose:2.8.7",
+                  "androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7",
+              ]
+          seen = []
+          for d in deps:
+              if d not in seen:
+                  seen.append(d)
+          deps = seen
+
+          if not os.path.exists("settings.gradle.kts") and not os.path.exists("settings.gradle"):
+              open("settings.gradle.kts", "w").write(
+                  'pluginManagement {\n'
+                  '    repositories {\n        google()\n        mavenCentral()\n        gradlePluginPortal()\n    }\n'
+                  '}\n'
+                  'dependencyResolutionManagement {\n'
+                  '    repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)\n'
+                  '    repositories {\n        google()\n        mavenCentral()\n    }\n'
+                  '}\n'
+                  'rootProject.name = "AutoPilot"\n'
+                  'include(":app")\n')
+
+          if not os.path.exists("build.gradle.kts") and not os.path.exists("build.gradle"):
+              open("build.gradle.kts", "w").write(
+                  'plugins {\n'
+                  '    id("com.android.application") version "8.7.3" apply false\n'
+                  '    id("org.jetbrains.kotlin.android") version "2.0.21" apply false\n'
+                  '    id("org.jetbrains.kotlin.plugin.compose") version "2.0.21" apply false\n'
+                  '}\n')
+
+          if not has_app:
+              plugins = '    id("com.android.application")\n    id("org.jetbrains.kotlin.android")\n'
+              if compose:
+                  plugins += '    id("org.jetbrains.kotlin.plugin.compose")\n'
+              features = ""
+              if compose:
+                  features += "        compose = true\n"
+              if viewbinding:
+                  features += "        viewBinding = true\n"
+              dep_lines = ""
+              for d in deps:
+                  if d.startswith("androidx.compose") and d.count(":") == 2 and False:
+                      pass
+                  dep_lines += '    implementation("%s")\n' % d
+              if compose:
+                  dep_lines = '    implementation(platform("androidx.compose:compose-bom:2024.10.01"))\n' + dep_lines
+              proguard = 'proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")' if os.path.exists("app/proguard-rules.pro") else ''
+              app = (
+                  'plugins {\n' + plugins + '}\n\n'
+                  'android {\n'
+                  '    namespace = "' + pkg + '"\n'
+                  '    compileSdk = 35\n\n'
+                  '    defaultConfig {\n'
+                  '        applicationId = "' + pkg + '"\n'
+                  '        minSdk = 24\n'
+                  '        targetSdk = 34\n'
+                  '        versionCode = 1\n'
+                  '        versionName = "1.0"\n'
+                  '    }\n\n'
+                  '    buildTypes {\n'
+                  '        release {\n'
+                  '            isMinifyEnabled = false\n'
+                  '            ' + proguard + '\n'
+                  '        }\n'
+                  '    }\n\n'
+                  '    compileOptions {\n'
+                  '        sourceCompatibility = JavaVersion.VERSION_17\n'
+                  '        targetCompatibility = JavaVersion.VERSION_17\n'
+                  '    }\n'
+                  '    kotlinOptions {\n'
+                  '        jvmTarget = "17"\n'
+                  '    }\n'
+                  '    buildFeatures {\n' + features + '    }\n'
+                  '    lint {\n'
+                  '        abortOnError = false\n'
+                  '        checkReleaseBuilds = false\n'
+                  '    }\n'
+                  '}\n\n'
+                  'dependencies {\n' + dep_lines + '}\n')
+              open("app/build.gradle.kts", "w").write(app)
+              print("---- Generated app/build.gradle.kts ----")
+              print(app)
+          PYEOF
 
       - name: Ensure Gradle wrapper and SDK properties
         shell: bash
@@ -114,14 +239,17 @@ jobs:
           set -euo pipefail
           cd "${PROJECT_DIR}"
           if [ ! -f "./gradlew" ]; then
-            gradle wrapper --gradle-version 8.10.2 --distribution-type bin
+            T=$(mktemp -d)
+            (cd "$T" && echo "" > settings.gradle && gradle wrapper --gradle-version 8.10.2 --distribution-type bin)
+            cp "$T/gradlew" "$T/gradlew.bat" .
+            mkdir -p gradle && cp -r "$T/gradle/." gradle/
           fi
           chmod +x ./gradlew
           echo "sdk.dir=${ANDROID_HOME:-/usr/local/lib/android/sdk}" > local.properties
           cat << 'EOF' >> gradle.properties
           org.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8
-          org.gradle.caching=true
           android.useAndroidX=true
+          android.nonTransitiveRClass=true
           kotlin.code.style=official
           EOF
 
