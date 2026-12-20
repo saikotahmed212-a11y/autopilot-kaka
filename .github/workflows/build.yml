@@ -45,89 +45,136 @@ jobs:
           import re
           from pathlib import Path
 
-          # 1. Fix DohResolver.kt (OkHttp 4.12 Dns is not a fun interface)
+          # 1. Fix DohResolver.kt (OkHttp 4.12 Dns is not a Kotlin fun interface)
           doh_p = Path("app/src/main/java/com/autopilot/app/proxy/DohResolver.kt")
           if doh_p.exists():
               txt = doh_p.read_text(encoding="utf-8")
-              new_strict = (
-                  "    fun buildStrictBridgeDns(): Dns = object : Dns {\n"
-                  "        override fun lookup(hostname: String): List<InetAddress> {\n"
-                  '            return if (hostname == "127.0.0.1" || hostname.equals("localhost", ignoreCase = true)) {\n'
-                  "                listOf(InetAddress.getLoopbackAddress())\n"
-                  "            } else {\n"
-                  '                throw UnknownHostException("Direct DNS blocked by AutoPilot ZeroLeakGuard for $hostname")\n'
-                  "            }\n"
-                  "        }\n"
-                  "    }"
-              )
-              old_strict_re = re.compile(
-                  r"    fun buildStrictBridgeDns\(\): Dns = Dns \{ host ->\s*"
-                  r'if \(host == "127\.0\.0\.1" \|\| host\.equals\("localhost", ignoreCase = true\)\) \{\s*'
-                  r"listOf\(InetAddress\.getLoopbackAddress\(\)\)\s*"
-                  r"\} else \{\s*"
-                  r'throw UnknownHostException\("Direct DNS blocked by AutoPilot ZeroLeakGuard for \$host"\)\s*'
-                  r"\}\s*\}",
-                  re.M,
-              )
-              txt2, n1 = old_strict_re.subn(new_strict, txt)
 
-              new_boot = (
-                  "            val bootstrapDns = object : Dns {\n"
-                  "                override fun lookup(hostname: String): List<InetAddress> {\n"
-                  '                    return if (hostname == "cloudflare-dns.com" || hostname == "1.1.1.1") {\n'
-                  "                        listOf(InetAddress.getByAddress(byteArrayOf(1, 1, 1, 1)))\n"
-                  "                    } else {\n"
-                  "                        listOf(InetAddress.getByAddress(byteArrayOf(1, 0, 0, 1)))\n"
-                  "                    }\n"
-                  "                }\n"
-                  "            }"
+              txt2, n1 = re.subn(
+                  r"fun buildStrictBridgeDns\(\): Dns = Dns \{\s*host\s*->.*?\n    \}",
+                  (
+                      "fun buildStrictBridgeDns(): Dns = object : Dns {\n"
+                      "        override fun lookup(hostname: String): List<InetAddress> {\n"
+                      '            return if (hostname == "127.0.0.1" || hostname.equals("localhost", ignoreCase = true)) {\n'
+                      "                listOf(InetAddress.getLoopbackAddress())\n"
+                      "            } else {\n"
+                      '                throw UnknownHostException("Direct DNS blocked by AutoPilot ZeroLeakGuard for $hostname")\n'
+                      "            }\n"
+                      "        }\n"
+                      "    }"
+                  ),
+                  txt,
+                  flags=re.S,
               )
-              old_boot_re = re.compile(
-                  r"            val bootstrapDns = Dns \{ host ->\s*"
-                  r'if \(host == "cloudflare-dns\.com" \|\| host == "1\.1\.1\.1"\) \{\s*'
-                  r"listOf\(InetAddress\.getByAddress\(byteArrayOf\(1, 1, 1, 1\)\)\)\s*"
-                  r"\} else \{\s*"
-                  r"listOf\(InetAddress\.getByAddress\(byteArrayOf\(1, 0, 0, 1\)\)\)\s*"
-                  r"\}\s*\}",
-                  re.M,
+
+              txt2, n2 = re.subn(
+                  r"fun buildOkHttpDns\(endpointUrl: String = dohUrl\): Dns = Dns \{\s*host\s*->.*?\n    \}",
+                  (
+                      "fun buildOkHttpDns(endpointUrl: String = dohUrl): Dns = object : Dns {\n"
+                      "        override fun lookup(hostname: String): List<InetAddress> {\n"
+                      "            parseIpv4Literal(hostname)?.let { return listOf(it) }\n"
+                      "            val resolved = resolveHostViaBootstrap(hostname, endpointUrl)\n"
+                      "            return if (resolved != null) {\n"
+                      "                dohQueries.incrementAndGet()\n"
+                      "                listOf(resolved)\n"
+                      "            } else {\n"
+                      "                val fallback = runCatching {\n"
+                      "                    underlyingNetworkProvider()?.getAllByName(hostname)?.toList().orEmpty()\n"
+                      "                }.getOrDefault(emptyList())\n"
+                      "                if (fallback.isNotEmpty()) fallback\n"
+                      '                else throw UnknownHostException("DoH resolution failed for $hostname")\n'
+                      "            }\n"
+                      "        }\n"
+                      "    }"
+                  ),
+                  txt2,
+                  flags=re.S,
               )
-              txt2, n2 = old_boot_re.subn(new_boot, txt2)
+
+              txt2, n3 = re.subn(
+                  r"val bootstrapDns = Dns \{\s*host\s*->.*?\n            \}",
+                  (
+                      "val bootstrapDns = object : Dns {\n"
+                      "                override fun lookup(hostname: String): List<InetAddress> {\n"
+                      "                    return when (hostname.lowercase()) {\n"
+                      '                        "cloudflare-dns.com", "1.1.1.1" -> listOf(InetAddress.getByAddress(byteArrayOf(1, 1, 1, 1)))\n'
+                      '                        "dns.google", "8.8.8.8" -> listOf(InetAddress.getByAddress(byteArrayOf(8, 8, 8, 8)))\n'
+                      "                        else -> listOf(InetAddress.getByAddress(byteArrayOf(1, 0, 0, 1)))\n"
+                      "                    }\n"
+                      "                }\n"
+                      "            }"
+                  ),
+                  txt2,
+                  flags=re.S,
+              )
+
+              leftover = [
+                  m.group(0)
+                  for m in re.finditer(r"(.{0,10})Dns\s*\{", txt2)
+                  if ": Dns {" not in m.group(0)
+              ]
+              assert not leftover, f"Unpatched Dns SAM remains in {doh_p}: {leftover}"
+              assert "return@Dns" not in txt2, f"Unpatched return@Dns remains in {doh_p}"
               if txt2 != txt:
                   doh_p.write_text(txt2, encoding="utf-8")
-              print(f"DohResolver patched: strict={n1}, bootstrap={n2}")
+              print(f"DohResolver patched: strict={n1}, okHttp={n2}, bootstrap={n3}")
 
-          # 2. Fix AutoPilotViewModel.kt (recursive type inference & init order)
-          vm_p = Path("app/src/main/java/com/autopilot/app/ui/AutoPilotViewModel.kt")
-          if vm_p.exists():
-              txt = vm_p.read_text(encoding="utf-8")
-              txt2, m1 = re.subn(
-                  r"^(\s*)val webViewPool = WebViewPoolManager\(",
-                  r"\1val webViewPool: WebViewPoolManager = WebViewPoolManager(",
+          # 2. Fix LogSanitizer.kt (explicit non-null String type for Kotlin 2.0 K2)
+          log_p = Path("app/src/main/java/com/autopilot/app/security/LogSanitizer.kt")
+          if log_p.exists():
+              txt = log_p.read_text(encoding="utf-8")
+              txt2, m = re.subn(
+                  r"^(\s*)var out = raw\s*$",
+                  r'\1var out: String = raw ?: return ""',
                   txt,
                   flags=re.M,
               )
-              txt2, m2 = re.subn(
-                  r"^(\s*)val automationEngine = AutomationEngine\(",
-                  r"\1val automationEngine: AutomationEngine = AutomationEngine(",
-                  txt2,
-                  flags=re.M,
-              )
-              block_re = re.compile(
-                  r"(    val webViewPool: WebViewPoolManager = WebViewPoolManager\(.*?\n    \)\n\n"
-                  r"    val automationEngine: AutomationEngine = AutomationEngine\(.*?\n    \)\n\n)",
-                  re.S,
-              )
-              anchor = "    val tunnelState: StateFlow<TunnelGuardState> = ZeroLeakGuard.guardState"
-              m_blk = block_re.search(txt2)
-              moved = 0
-              if m_blk and anchor in txt2 and m_blk.end() < txt2.index(anchor):
-                  block = m_blk.group(1)
-                  txt2 = txt2[:m_blk.start()] + txt2[m_blk.end():]
-                  txt2 = txt2.replace(anchor, block + anchor, 1)
-                  moved = 1
               if txt2 != txt:
-                  vm_p.write_text(txt2, encoding="utf-8")
-              print(f"AutoPilotViewModel patched: webViewPool={m1}, automationEngine={m2}, moved={moved}")
+                  log_p.write_text(txt2, encoding="utf-8")
+              print(f"LogSanitizer patched: count={m}")
+
+          # 3. Fix VpnProtectionScreen.kt (missing compose layout padding import)
+          vpn_p = Path("app/src/main/java/com/autopilot/app/ui/screens/VpnProtectionScreen.kt")
+          if vpn_p.exists():
+              txt = vpn_p.read_text(encoding="utf-8")
+              pad_imp = "import androidx.compose.foundation.layout.padding"
+              added_pad = 0
+              if ".padding(" in txt and pad_imp not in txt:
+                  target = "import androidx.compose.foundation.layout.height"
+                  if target in txt:
+                      txt2 = txt.replace(target, target + "\n" + pad_imp, 1)
+                  else:
+                      txt2 = txt.replace(
+                          "import androidx.compose.foundation.layout.Arrangement",
+                          "import androidx.compose.foundation.layout.Arrangement\n" + pad_imp,
+                          1,
+                      )
+                  vpn_p.write_text(txt2, encoding="utf-8")
+                  added_pad = 1
+              print(f"VpnProtectionScreen patched: added_padding_import={added_pad}")
+
+          # 4. Fix AutoPilotViewModel.kt (check both package paths for older ZIPs)
+          for vm_p in [
+              Path("app/src/main/java/com/autopilot/app/AutoPilotViewModel.kt"),
+              Path("app/src/main/java/com/autopilot/app/ui/AutoPilotViewModel.kt"),
+          ]:
+              if vm_p.exists():
+                  txt = vm_p.read_text(encoding="utf-8")
+                  txt2, m1 = re.subn(
+                      r"^(\s*)val webViewPool = WebViewPoolManager\(",
+                      r"\1val webViewPool: WebViewPoolManager = WebViewPoolManager(",
+                      txt,
+                      flags=re.M,
+                  )
+                  txt2, m2 = re.subn(
+                      r"^(\s*)val automationEngine = AutomationEngine\(",
+                      r"\1val automationEngine: AutomationEngine = AutomationEngine(",
+                      txt2,
+                      flags=re.M,
+                  )
+                  if txt2 != txt:
+                      vm_p.write_text(txt2, encoding="utf-8")
+                  print(f"{vm_p} patched: webViewPool={m1}, automationEngine={m2}")
           PY
 
       - name: Set up JDK 17
