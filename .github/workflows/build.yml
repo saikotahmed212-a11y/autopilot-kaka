@@ -320,7 +320,13 @@ jobs:
           def fix_log(src):
               return src.replace("var out = input\n", "var out: String = input\n")
 
+          def fix_root(src):
+              src = re.sub(r'("appops set \$pkg START_FOREGROUND allow"\s*\n\s*\))', r'\1\n            Unit', src)
+              src = re.sub(r"('\$dataDir/cache'\"\s*\n\s*\))", r'\1\n            Unit', src)
+              return src
+
           patch("DohResolver.kt", fix_doh)
+          patch("RootCommandExecutor.kt", fix_root)
           patch("LogSanitizer.kt", fix_log)
           PYX
 
