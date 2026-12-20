@@ -39,12 +39,9 @@ jobs:
           export ANDROID_HOME="$SDK_ROOT"
           export ANDROID_SDK_ROOT="$SDK_ROOT"
           yes | sdkmanager --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
-          sdkmanager --sdk_root="$SDK_ROOT" --install \
-            "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.0" >/dev/null || true
+          sdkmanager --sdk_root="$SDK_ROOT" --install "platform-tools" "platforms;android-35" "build-tools;35.0.0" >/dev/null || true
 
-      - name: Extract project archive
+      - name: Extract patch archive
         shell: bash
         run: |
           set -euo pipefail
@@ -54,7 +51,7 @@ jobs:
           fi
           if [ -z "$ZIP_FILE" ]; then echo "No ZIP found in repo root"; exit 1; fi
           echo "Using archive: $ZIP_FILE"
-          rm -rf _src && mkdir -p _src
+          rm -rf _src _work && mkdir -p _src _work
           unzip -q -o "$ZIP_FILE" -d _src
 
           for i in 1 2 3; do
@@ -67,201 +64,230 @@ jobs:
             rm -f "$INNER"
           done
 
-          MANIFEST=$(find _src -path "*/app/src/main/AndroidManifest.xml" | awk '{print length, $0}' | sort -n | head -n 1 | cut -d' ' -f2- || true)
-          if [ -z "$MANIFEST" ]; then
-            echo "ERROR: app/src/main/AndroidManifest.xml not found. File list:"
-            find _src | head -n 150
+          APPSRC=$(find _src -type d -path "*/app/src" | awk '{print length, $0}' | sort -n | head -n 1 | cut -d' ' -f2- || true)
+          if [ -z "$APPSRC" ]; then
+            echo "ERROR: app/src not found in zip. File list:"
+            find _src | head -n 100
             exit 1
           fi
-          PROJECT_DIR=$(dirname "$(dirname "$(dirname "$(dirname "$MANIFEST")")")")
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Project dir: $PROJECT_DIR"
-          echo "---- Project files ----"
-          find "$PROJECT_DIR" -maxdepth 7 -type f | head -n 150
+          PATCH_ROOT=$(dirname "$(dirname "$APPSRC")")
+          echo "Patch root: $PATCH_ROOT"
+          cp -r "$PATCH_ROOT"/. _work/
+          rm -rf _work/.github _work/.git
+          echo "PROJECT_DIR=_work" >> "$GITHUB_ENV"
 
-      - name: Generate Gradle files if missing
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - << 'PYEOF'
-          import os, re, sys
-          os.chdir(os.environ["PROJECT_DIR"])
-
-          has_settings = os.path.exists("settings.gradle.kts") or os.path.exists("settings.gradle")
-          has_app = os.path.exists("app/build.gradle.kts") or os.path.exists("app/build.gradle")
-          if has_settings and has_app:
-              print("Gradle files already exist, skipping generation")
-              sys.exit(0)
-
-          code = ""
-          for root, _, files in os.walk("app/src"):
-              for f in files:
-                  if f.endswith((".kt", ".java")):
-                      p = os.path.join(root, f)
-                      code += open(p, encoding="utf-8", errors="ignore").read() + "\n"
-
-          mpath = "app/src/main/AndroidManifest.xml"
-          manifest = open(mpath, encoding="utf-8", errors="ignore").read()
-          m = re.search(r'<manifest[^>]*?\spackage\s*=\s*"([^"]+)"', manifest, re.S)
-          pkg = m.group(1) if m else None
-          if m:
-              head_end = manifest.index(">", manifest.index("<manifest"))
-              head = manifest[:head_end]
-              head = re.sub(r'\spackage\s*=\s*"[^"]+"', '', head, count=1)
-              open(mpath, "w", encoding="utf-8").write(head + manifest[head_end:])
-          if not pkg:
-              pk = re.findall(r'^package\s+([\w.]+)', code, re.M)
-              pkg = min(pk, key=lambda s: (s.count("."), len(s))) if pk else "com.autopilot.app"
-          print("Package:", pkg)
-
-          compose = "androidx.compose" in code
-          viewbinding = ".databinding." in code
-
-          mapping = [
-              ("okhttp3", "com.squareup.okhttp3:okhttp:4.12.0"),
-              ("com.google.gson", "com.google.code.gson:gson:2.11.0"),
-              ("kotlinx.coroutines", "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1"),
-              ("androidx.appcompat", "androidx.appcompat:appcompat:1.7.0"),
-              ("com.google.android.material", "com.google.android.material:material:1.12.0"),
-              ("androidx.constraintlayout", "androidx.constraintlayout:constraintlayout:2.1.4"),
-              ("androidx.recyclerview", "androidx.recyclerview:recyclerview:1.3.2"),
-              ("androidx.cardview", "androidx.cardview:cardview:1.0.0"),
-              ("androidx.fragment", "androidx.fragment:fragment-ktx:1.8.5"),
-              ("androidx.activity", "androidx.activity:activity-ktx:1.9.3"),
-              ("androidx.lifecycle", "androidx.lifecycle:lifecycle-runtime-ktx:2.8.7"),
-              ("androidx.lifecycle.viewmodel", "androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.7"),
-              ("androidx.work", "androidx.work:work-runtime-ktx:2.9.1"),
-              ("androidx.datastore", "androidx.datastore:datastore-preferences:1.1.1"),
-              ("androidx.preference", "androidx.preference:preference-ktx:1.2.1"),
-              ("androidx.documentfile", "androidx.documentfile:documentfile:1.0.1"),
-              ("androidx.swiperefreshlayout", "androidx.swiperefreshlayout:swiperefreshlayout:1.1.0"),
-              ("androidx.localbroadcastmanager", "androidx.localbroadcastmanager:localbroadcastmanager:1.1.0"),
-              ("androidx.navigation", "androidx.navigation:navigation-compose:2.8.4" if compose else "androidx.navigation:navigation-fragment-ktx:2.8.4"),
-          ]
-          deps = ["androidx.core:core-ktx:1.13.1"]
-          for prefix, coord in mapping:
-              if re.search(r'^\s*import\s+' + re.escape(prefix), code, re.M) or re.search(r'import\s+' + re.escape(prefix), code):
-                  deps.append(coord)
-          if compose:
-              deps += [
-                  "androidx.activity:activity-compose:1.9.3",
-                  "androidx.compose.ui:ui",
-                  "androidx.compose.ui:ui-graphics",
-                  "androidx.compose.ui:ui-tooling-preview",
-                  "androidx.compose.material3:material3",
-                  "androidx.compose.material:material-icons-extended",
-                  "androidx.lifecycle:lifecycle-runtime-compose:2.8.7",
-                  "androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7",
-              ]
-          seen = []
-          for d in deps:
-              if d not in seen:
-                  seen.append(d)
-          deps = seen
-
-          if not os.path.exists("settings.gradle.kts") and not os.path.exists("settings.gradle"):
-              open("settings.gradle.kts", "w").write(
-                  'pluginManagement {\n'
-                  '    repositories {\n        google()\n        mavenCentral()\n        gradlePluginPortal()\n    }\n'
-                  '}\n'
-                  'dependencyResolutionManagement {\n'
-                  '    repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)\n'
-                  '    repositories {\n        google()\n        mavenCentral()\n    }\n'
-                  '}\n'
-                  'rootProject.name = "AutoPilot"\n'
-                  'include(":app")\n')
-
-          if not os.path.exists("build.gradle.kts") and not os.path.exists("build.gradle"):
-              open("build.gradle.kts", "w").write(
-                  'plugins {\n'
-                  '    id("com.android.application") version "8.7.3" apply false\n'
-                  '    id("org.jetbrains.kotlin.android") version "2.0.21" apply false\n'
-                  '    id("org.jetbrains.kotlin.plugin.compose") version "2.0.21" apply false\n'
-                  '}\n')
-
-          if not has_app:
-              plugins = '    id("com.android.application")\n    id("org.jetbrains.kotlin.android")\n'
-              if compose:
-                  plugins += '    id("org.jetbrains.kotlin.plugin.compose")\n'
-              features = ""
-              if compose:
-                  features += "        compose = true\n"
-              if viewbinding:
-                  features += "        viewBinding = true\n"
-              dep_lines = ""
-              for d in deps:
-                  if d.startswith("androidx.compose") and d.count(":") == 2 and False:
-                      pass
-                  dep_lines += '    implementation("%s")\n' % d
-              if compose:
-                  dep_lines = '    implementation(platform("androidx.compose:compose-bom:2024.10.01"))\n' + dep_lines
-              proguard = 'proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")' if os.path.exists("app/proguard-rules.pro") else ''
-              app = (
-                  'plugins {\n' + plugins + '}\n\n'
-                  'android {\n'
-                  '    namespace = "' + pkg + '"\n'
-                  '    compileSdk = 35\n\n'
-                  '    defaultConfig {\n'
-                  '        applicationId = "' + pkg + '"\n'
-                  '        minSdk = 24\n'
-                  '        targetSdk = 34\n'
-                  '        versionCode = 1\n'
-                  '        versionName = "1.0"\n'
-                  '    }\n\n'
-                  '    buildTypes {\n'
-                  '        release {\n'
-                  '            isMinifyEnabled = false\n'
-                  '            ' + proguard + '\n'
-                  '        }\n'
-                  '    }\n\n'
-                  '    compileOptions {\n'
-                  '        sourceCompatibility = JavaVersion.VERSION_17\n'
-                  '        targetCompatibility = JavaVersion.VERSION_17\n'
-                  '    }\n'
-                  '    kotlinOptions {\n'
-                  '        jvmTarget = "17"\n'
-                  '    }\n'
-                  '    buildFeatures {\n' + features + '    }\n'
-                  '    lint {\n'
-                  '        abortOnError = false\n'
-                  '        checkReleaseBuilds = false\n'
-                  '    }\n'
-                  '}\n\n'
-                  'dependencies {\n' + dep_lines + '}\n')
-              open("app/build.gradle.kts", "w").write(app)
-              print("---- Generated app/build.gradle.kts ----")
-              print(app)
-          PYEOF
-
-      - name: Ensure Gradle wrapper and SDK properties
+      - name: Generate base project (manifest, gradle, core stubs)
         shell: bash
         run: |
           set -euo pipefail
           cd "${PROJECT_DIR}"
-          if [ ! -f "./gradlew" ]; then
-            T=$(mktemp -d)
-            (cd "$T" && echo "" > settings.gradle && gradle wrapper --gradle-version 8.10.2 --distribution-type bin)
-            cp "$T/gradlew" "$T/gradlew.bat" .
-            mkdir -p gradle && cp -r "$T/gradle/." gradle/
+          P=app/src/main/java/com/autopilot/app
+          mkdir -p "$P/core" app/src/main/res/xml
+
+          if [ ! -f settings.gradle.kts ] && [ ! -f settings.gradle ]; then
+          cat > settings.gradle.kts << 'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "AutoPilot"
+          include(":app")
+          EOF
           fi
-          chmod +x ./gradlew
-          echo "sdk.dir=${ANDROID_HOME:-/usr/local/lib/android/sdk}" > local.properties
-          cat << 'EOF' >> gradle.properties
+
+          if [ ! -f build.gradle.kts ] && [ ! -f build.gradle ]; then
+          cat > build.gradle.kts << 'EOF'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          EOF
+          fi
+
+          if [ ! -f app/build.gradle.kts ] && [ ! -f app/build.gradle ]; then
+          cat > app/build.gradle.kts << 'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.autopilot.app"
+              compileSdk = 35
+
+              defaultConfig {
+                  applicationId = "com.autopilot.app"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 700
+                  versionName = "7.0.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                      proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+              lint {
+                  abortOnError = false
+                  checkReleaseBuilds = false
+              }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("com.squareup.okhttp3:okhttp:4.12.0")
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+              implementation("androidx.webkit:webkit:1.12.1")
+          }
+          EOF
+          fi
+
+          if [ ! -f app/src/main/AndroidManifest.xml ]; then
+          cat > app/src/main/AndroidManifest.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+
+              <application
+                  android:allowBackup="false"
+                  android:dataExtractionRules="@xml/data_extraction_rules"
+                  android:fullBackupContent="@xml/backup_rules"
+                  android:networkSecurityConfig="@xml/network_security_config"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher_round"
+                  android:label="AutoPilot"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".vpn.AutoPilotVpnService"
+                      android:exported="false"
+                      android:permission="android.permission.BIND_VPN_SERVICE"
+                      android:foregroundServiceType="specialUse">
+                      <intent-filter>
+                          <action android:name="android.net.VpnService" />
+                      </intent-filter>
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="vpn_kill_switch" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          fi
+
+          if [ ! -f "$P/core/ProxyProtocol.kt" ]; then
+          cat > "$P/core/ProxyProtocol.kt" << 'EOF'
+          package com.autopilot.app.core
+
+          enum class ProxyProtocol { HTTP, HTTPS, SOCKS5 }
+          EOF
+          fi
+
+          if [ ! -f "$P/core/BrowserEnvMode.kt" ]; then
+          cat > "$P/core/BrowserEnvMode.kt" << 'EOF'
+          package com.autopilot.app.core
+
+          enum class BrowserEnvMode { MIXED_AUTO, WINDOWS, MAC, IPHONE, ANDROID }
+          EOF
+          fi
+
+          if [ ! -f "$P/core/ResidentialProxyNode.kt" ]; then
+          cat > "$P/core/ResidentialProxyNode.kt" << 'EOF'
+          package com.autopilot.app.core
+
+          data class ResidentialProxyNode(
+              val host: String,
+              val port: Int,
+              val protocol: ProxyProtocol = ProxyProtocol.HTTP,
+              val username: String = "",
+              val password: String = ""
+          ) {
+              val hasAuth: Boolean
+                  get() = username.isNotEmpty() && password.isNotEmpty()
+          }
+          EOF
+          fi
+
+          if [ ! -f "$P/MainActivity.kt" ]; then
+          cat > "$P/MainActivity.kt" << 'EOF'
+          package com.autopilot.app
+
+          import android.app.Activity
+          import android.os.Bundle
+          import android.widget.TextView
+
+          class MainActivity : Activity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val tv = TextView(this)
+                  tv.text = "AutoPilot v7 core build"
+                  tv.textSize = 20f
+                  tv.setPadding(48, 96, 48, 48)
+                  setContentView(tv)
+              }
+          }
+          EOF
+          fi
+
+          cat >> gradle.properties << 'EOF'
           org.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8
           android.useAndroidX=true
           android.nonTransitiveRClass=true
           kotlin.code.style=official
           EOF
 
-      - name: Sanitize Kotlin sources
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "${PROJECT_DIR}"
+          echo "sdk.dir=${ANDROID_HOME:-/usr/local/lib/android/sdk}" > local.properties
+
+          if [ ! -f gradlew ]; then
+            T=$(mktemp -d)
+            (cd "$T" && touch settings.gradle && gradle wrapper --gradle-version 8.10.2 --distribution-type bin)
+            cp "$T/gradlew" "$T/gradlew.bat" .
+            mkdir -p gradle && cp -r "$T/gradle/." gradle/
+          fi
+          chmod +x gradlew
+
           while IFS= read -r -d '' f; do
             sed -i 's/\r$//' "$f"
             sed -i '1s/^\xEF\xBB\xBF//' "$f"
-          done < <(find . -type f -name "*.kt" -print0 2>/dev/null || true)
+          done < <(find app/src -type f -name "*.kt" -print0)
+
+          echo "---- Project files ----"
+          find . -type f -not -path "./gradle/*" -not -name "*.png" | sort | head -n 80
 
       - name: Cache Gradle packages
         uses: actions/cache@v4
@@ -269,7 +295,7 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-${{ runner.os }}-${{ hashFiles('*.zip') }}
+          key: gradle-${{ runner.os }}-v7-base
           restore-keys: |
             gradle-${{ runner.os }}-
 
