@@ -145,6 +145,7 @@ jobs:
               }
               kotlinOptions {
                   jvmTarget = "17"
+                  languageVersion = "1.9"
               }
               lint {
                   abortOnError = false
@@ -288,6 +289,40 @@ jobs:
 
           echo "---- Project files ----"
           find . -type f -not -path "./gradle/*" -not -name "*.png" | sort | head -n 80
+
+      - name: Apply compile fixes
+        shell: bash
+        run: |
+          cd "${PROJECT_DIR}"
+          python3 - << 'PYX'
+          import re, glob
+
+          def patch(pattern, fn):
+              for path in glob.glob("app/src/**/" + pattern, recursive=True):
+                  src = open(path, encoding="utf-8").read()
+                  new = fn(src)
+                  if new != src:
+                      open(path, "w", encoding="utf-8").write(new)
+                      print("patched", path)
+
+          def fix_doh(src):
+              if "dnsOf" in src:
+                  return src
+              src = re.sub(r"\bDns\s*\{\s*host\s*->", "dnsOf { host ->", src)
+              src += (
+                  "\n\nprivate inline fun dnsOf(crossinline f: (String) -> List<java.net.InetAddress>): okhttp3.Dns =\n"
+                  "    object : okhttp3.Dns {\n"
+                  "        override fun lookup(hostname: String): List<java.net.InetAddress> = f(hostname)\n"
+                  "    }\n"
+              )
+              return src
+
+          def fix_log(src):
+              return src.replace("var out = input\n", "var out: String = input\n")
+
+          patch("DohResolver.kt", fix_doh)
+          patch("LogSanitizer.kt", fix_log)
+          PYX
 
       - name: Cache Gradle packages
         uses: actions/cache@v4
